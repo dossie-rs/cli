@@ -610,15 +610,20 @@ fn group_specs(files: Vec<(String, Vec<u8>)>) -> Result<Vec<Spec>, BundleError> 
             .push((rest.to_string(), bytes));
     }
 
-    let mut specs = Vec::with_capacity(dir_order.len());
+    // Resolve each directory's source document first, skipping any that hold
+    // only assets (no Markdown/AsciiDoc). Assigning ids to real specs only keeps
+    // an asset-only `1234-assets/` directory from colliding with the `1234-*`
+    // spec, and stops one doc-less directory from failing the whole package.
+    struct Resolved {
+        dir_name: String,
+        source_path: String,
+        format: DocFormat,
+        source_bytes: Vec<u8>,
+        assets: Vec<Asset>,
+    }
+    let mut resolved: Vec<Resolved> = Vec::new();
     for dir_name in dir_order {
         let entries = by_dir.remove(&dir_name).unwrap_or_default();
-
-        let id = extract_spec_id(&dir_name).ok_or_else(|| {
-            BundleError::Invalid(format!(
-                "spec directory {dir_name} does not start with a numeric prefix"
-            ))
-        })?;
 
         // Pick the source file: prefer Markdown, then AsciiDoc; among
         // candidates of equal precedence pick the alphabetically first.
@@ -638,9 +643,8 @@ fn group_specs(files: Vec<(String, Vec<u8>)>) -> Result<Vec<Spec>, BundleError> 
         } else if let Some((p, b)) = asciidoc.first() {
             (p.clone(), DocFormat::Asciidoc, b.clone())
         } else {
-            return Err(BundleError::Invalid(format!(
-                "spec directory {dir_name} contains no Markdown or AsciiDoc source"
-            )));
+            // No document — this directory is assets, not a spec.
+            continue;
         };
 
         let assets: Vec<Asset> = entries
@@ -653,13 +657,36 @@ fn group_specs(files: Vec<(String, Vec<u8>)>) -> Result<Vec<Spec>, BundleError> 
             })
             .collect();
 
+        resolved.push(Resolved {
+            dir_name,
+            source_path,
+            format,
+            source_bytes,
+            assets,
+        });
+    }
+
+    // Disambiguate up front so several specs sharing a numeric prefix (e.g.
+    // date-stamped `2024-01-01-*` names) all survive instead of overwriting one
+    // another downstream.
+    let ids = assign_spec_ids(resolved.iter().map(|r| r.dir_name.as_str()));
+
+    let mut specs = Vec::with_capacity(resolved.len());
+    for r in resolved {
+        let id = ids.get(&r.dir_name).cloned().ok_or_else(|| {
+            BundleError::Invalid(format!(
+                "spec directory {} does not start with a numeric prefix",
+                r.dir_name
+            ))
+        })?;
+
         specs.push(Spec {
             id,
-            dir_name,
-            format,
-            source_path,
-            source: source_bytes,
-            assets,
+            dir_name: r.dir_name,
+            format: r.format,
+            source_path: r.source_path,
+            source: r.source_bytes,
+            assets: r.assets,
         });
     }
 
@@ -703,20 +730,88 @@ fn visit_spec_dir(
     Ok(())
 }
 
-/// Extract the spec id from a directory name like `"0001-authentication"`.
-/// Requires at least four leading digits followed by `-`.
-pub fn extract_spec_id(dir_name: &str) -> Option<String> {
-    let digits: String = dir_name
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.len() < 4 {
+/// Extract the numeric spec id from a directory name or file stem.
+///
+/// The name may carry an optional alphabetic tag before the number
+/// (`eip-1`, `CIP-0001`, `adr-076`, `RFC-3720`), separated by `-` or `_`, or
+/// start with the number directly (`0001-name`, `20150729_name`). The returned
+/// id is the digit run alone. To avoid grabbing an incidental number out of an
+/// ordinary word (`3d-model`), the digits must be followed by a separator
+/// (`-` `_` `.`) or the end of the name.
+///
+/// Note that several distinct names can reduce to the same numeric id (e.g.
+/// `2024-01-01-a` and `2024-01-02-b` both yield `2024`). Callers that discover a
+/// whole directory must funnel the names through [`assign_spec_ids`] so those
+/// collisions are disambiguated instead of silently overwriting one another.
+pub fn extract_spec_id(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+
+    // Locate where the numeric run begins: either at the very start, or after
+    // an alphabetic tag and a single `-`/`_` separator.
+    let start = if bytes.first().is_some_and(u8::is_ascii_digit) {
+        0
+    } else {
+        let mut j = 0;
+        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        if j == 0 || !matches!(bytes.get(j), Some(b'-') | Some(b'_')) {
+            return None;
+        }
+        j + 1
+    };
+
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start {
         return None;
     }
-    if dir_name.as_bytes().get(digits.len()) != Some(&b'-') {
+
+    // The digit run must end at a boundary so `0001x` (no separator) is not a
+    // spec while `0001-x`, `0001.md`, and a bare `0001` are.
+    if !matches!(bytes.get(end), None | Some(b'-') | Some(b'_') | Some(b'.')) {
         return None;
     }
-    Some(digits)
+
+    Some(name[start..end].to_string())
+}
+
+/// Assign a unique id to every discovered spec name (a directory name or a
+/// flat-file stem).
+///
+/// The id is normally the numeric run recovered by [`extract_spec_id`]. When
+/// several names share the same numeric id they would collide; rather than
+/// silently keeping only one, every member of a colliding group falls back to
+/// its full name as the id, so no spec is dropped. The result depends only on
+/// the set of names — not on filesystem or iteration order — so the CLI (which
+/// builds the package) and the server (which re-derives ids while reading the
+/// package) always agree.
+pub fn assign_spec_ids<'a, I>(names: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut groups: BTreeMap<String, Vec<&'a str>> = BTreeMap::new();
+    for name in names {
+        if let Some(numeric) = extract_spec_id(name) {
+            groups.entry(numeric).or_default().push(name);
+        }
+    }
+
+    let mut ids = BTreeMap::new();
+    for (numeric, mut group) in groups {
+        group.sort_unstable();
+        group.dedup();
+        if group.len() == 1 {
+            ids.insert(group[0].to_string(), numeric);
+        } else {
+            for name in group {
+                ids.insert(name.to_string(), name.to_string());
+            }
+        }
+    }
+    ids
 }
 
 #[cfg(test)]
@@ -972,11 +1067,74 @@ mod tests {
     }
 
     #[test]
-    fn extract_spec_id_requires_four_digits_and_dash() {
+    fn extract_spec_id_reads_numeric_prefix() {
+        // Plain leading numbers, any length (>= 1 digit).
         assert_eq!(extract_spec_id("0001-x"), Some("0001".into()));
         assert_eq!(extract_spec_id("12345-x"), Some("12345".into()));
-        assert_eq!(extract_spec_id("001-x"), None);
-        assert_eq!(extract_spec_id("0001x"), None);
-        assert_eq!(extract_spec_id("abcd-x"), None);
+        assert_eq!(extract_spec_id("001-x"), Some("001".into()));
+        assert_eq!(extract_spec_id("263-prng"), Some("263".into()));
+        assert_eq!(extract_spec_id("0001"), Some("0001".into()));
+        assert_eq!(extract_spec_id("20150729_x"), Some("20150729".into()));
+        assert_eq!(extract_spec_id("0001.md"), Some("0001".into()));
+    }
+
+    #[test]
+    fn extract_spec_id_reads_tagged_prefix() {
+        // An alphabetic tag plus `-`/`_` separator before the number.
+        assert_eq!(extract_spec_id("eip-1.md"), Some("1".into()));
+        assert_eq!(extract_spec_id("CIP-0001"), Some("0001".into()));
+        assert_eq!(extract_spec_id("adr-076-fees"), Some("076".into()));
+        assert_eq!(extract_spec_id("RFC-3720-title"), Some("3720".into()));
+        assert_eq!(extract_spec_id("hip_0009"), Some("0009".into()));
+    }
+
+    #[test]
+    fn extract_spec_id_rejects_non_specs() {
+        assert_eq!(extract_spec_id("0001x"), None); // digits need a boundary
+        assert_eq!(extract_spec_id("3d-model"), None); // number glued to a word
+        assert_eq!(extract_spec_id("abcd-x"), None); // no number
+        assert_eq!(extract_spec_id("README.md"), None);
+        assert_eq!(extract_spec_id("kep.yaml"), None);
+    }
+
+    #[test]
+    fn assign_spec_ids_disambiguates_collisions() {
+        // Unique numeric prefixes keep their clean numeric id.
+        let ids = assign_spec_ids(["0001-a", "0002-b"]);
+        assert_eq!(ids.get("0001-a").map(String::as_str), Some("0001"));
+        assert_eq!(ids.get("0002-b").map(String::as_str), Some("0002"));
+
+        // Date-stamped names that reduce to the same year fall back to their
+        // full names so neither is dropped.
+        let ids = assign_spec_ids(["2024-01-01-a", "2024-02-02-b", "2023-only"]);
+        assert_eq!(
+            ids.get("2024-01-01-a").map(String::as_str),
+            Some("2024-01-01-a")
+        );
+        assert_eq!(
+            ids.get("2024-02-02-b").map(String::as_str),
+            Some("2024-02-02-b")
+        );
+        assert_eq!(ids.get("2023-only").map(String::as_str), Some("2023"));
+    }
+
+    #[test]
+    fn group_specs_keeps_colliding_date_prefixes() {
+        // Two RFCs filed the same day previously collapsed to one; now both
+        // survive under their full names.
+        let files = vec![
+            (
+                "20150729-alpha/20150729-alpha.md".to_string(),
+                b"# Alpha\n".to_vec(),
+            ),
+            (
+                "20150729-beta/20150729-beta.md".to_string(),
+                b"# Beta\n".to_vec(),
+            ),
+        ];
+        let specs = group_specs(files).unwrap();
+        let mut ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["20150729-alpha", "20150729-beta"]);
     }
 }

@@ -864,6 +864,31 @@ fn load_specs_from_json(path: &Path, _config: &ProjectConfiguration) -> Result<L
     })
 }
 
+/// Warn when several spec names collapsed to the same numeric id and were kept
+/// under their full names instead of one silently overwriting the others.
+fn report_id_collisions(names: &[&str], ids: &std::collections::BTreeMap<String, String>) {
+    use std::collections::BTreeMap;
+    let mut collisions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for key in names {
+        if let Some(numeric) = extract_spec_id(key) {
+            let assigned = ids.get(*key).cloned().unwrap_or_default();
+            if assigned != numeric {
+                collisions
+                    .entry(numeric)
+                    .or_default()
+                    .push((*key).to_string());
+            }
+        }
+    }
+    for (numeric, names) in &collisions {
+        eprintln!(
+            "Warning: {} specs share the numeric id {numeric} ({}); keeping each under its full name so none is dropped.",
+            names.len(),
+            names.join(", ")
+        );
+    }
+}
+
 fn load_specs_from_directory(
     dir: &Path,
     project_config: &ProjectConfiguration,
@@ -877,10 +902,18 @@ fn load_specs_from_directory(
         bail!("Provided path is not a directory: {}", dir.display());
     }
 
-    let mut dir_locations: HashMap<String, (String, PathBuf)> = HashMap::new();
-    let mut file_locations: HashMap<String, (String, PathBuf, DocFormat)> = HashMap::new();
-    let mut ordered_ids = Vec::new();
-    let mut discovered_ids: HashSet<String> = HashSet::new();
+    // Discover specs one "unit" at a time, keyed by the spec name — a
+    // `0001-foo/` directory name or a flat `0001-foo.md` file stem. A flat file
+    // and a directory of the same name combine into a single unit (the document
+    // plus its assets). Keying by name (rather than by numeric id) is what lets
+    // two names that share a number both survive.
+    struct Unit {
+        file: Option<(PathBuf, DocFormat)>,
+        dir: Option<PathBuf>,
+    }
+    let mut units: HashMap<String, Unit> = HashMap::new();
+    let mut unit_order: Vec<String> = Vec::new();
+
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -889,16 +922,19 @@ fn load_specs_from_directory(
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Invalid entry name under {}", dir.display()))?
             .to_string();
-        let Some(id) = extract_spec_id(&name) else {
+        if extract_spec_id(&name).is_none() {
             continue;
-        };
-
-        if discovered_ids.insert(id.clone()) {
-            ordered_ids.push(id.clone());
         }
 
         if path.is_dir() {
-            dir_locations.entry(id).or_insert((name, path));
+            let unit = units.entry(name.clone()).or_insert_with(|| {
+                unit_order.push(name.clone());
+                Unit {
+                    file: None,
+                    dir: None,
+                }
+            });
+            unit.dir = Some(path);
             continue;
         }
 
@@ -916,57 +952,105 @@ fn load_specs_from_directory(
             };
 
             if let Some(format) = format {
-                let dir_name = path
+                let stem = path
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .unwrap_or(&name)
                     .to_string();
-                file_locations.entry(id).or_insert((dir_name, path, format));
+                let unit = units.entry(stem.clone()).or_insert_with(|| {
+                    unit_order.push(stem.clone());
+                    Unit {
+                        file: None,
+                        dir: None,
+                    }
+                });
+                if unit.file.is_none() {
+                    unit.file = Some((path, format));
+                }
             }
         }
     }
 
-    if dir_locations.is_empty() && file_locations.is_empty() {
+    if units.is_empty() {
         bail!(
             "No spec documents found in {} (expected subdirectories like 0001-* or files like 0001-*.md)",
             dir.display()
         );
     }
 
+    // Resolve each unit to its document, dropping numbered directories that
+    // hold only assets (no Markdown/AsciiDoc inside). Doing this before ids are
+    // assigned keeps an asset-only `1234-assets/` directory from either
+    // aborting the scan or colliding with the real `1234-*` spec.
+    struct ResolvedUnit {
+        key: String,
+        doc_path: PathBuf,
+        format: DocFormat,
+        static_root: PathBuf,
+    }
+    let mut resolved: Vec<ResolvedUnit> = Vec::new();
+    for unit_key in &unit_order {
+        let unit = &units[unit_key];
+        if let Some((path, format)) = &unit.file {
+            let static_root = unit
+                .dir
+                .clone()
+                .or_else(|| path.parent().map(|p| p.to_path_buf()))
+                .unwrap_or_else(|| dir.to_path_buf());
+            resolved.push(ResolvedUnit {
+                key: unit_key.clone(),
+                doc_path: path.clone(),
+                format: *format,
+                static_root,
+            });
+        } else if let Some(path) = &unit.dir {
+            // A directory with no document inside is assets, not a spec.
+            if let Ok((doc_path, format)) = find_doc_file(path) {
+                resolved.push(ResolvedUnit {
+                    key: unit_key.clone(),
+                    doc_path,
+                    format,
+                    static_root: path.clone(),
+                });
+            }
+        }
+    }
+
+    if resolved.is_empty() {
+        bail!(
+            "No spec documents found in {} (expected subdirectories like 0001-* or files like 0001-*.md)",
+            dir.display()
+        );
+    }
+
+    // Assign ids, disambiguating names that share a numeric prefix so none is
+    // silently dropped. This matches the package builder/reader exactly, so
+    // `list`/`build` and `push` agree on every id.
+    let resolved_keys: Vec<&str> = resolved.iter().map(|u| u.key.as_str()).collect();
+    let ids = dossiers::bundle::assign_spec_ids(resolved_keys.iter().copied());
+    report_id_collisions(&resolved_keys, &ids);
+
     let mut specs = Vec::new();
     let mut pending_specs: Vec<PendingSpec> = Vec::new();
     let mut static_mounts = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
     let metadata_reader = MetadataReader::new(project_config.clone());
     let git_repo = open_git_repository(dir);
     let mut all_git_paths: HashSet<PathBuf> = HashSet::new();
 
-    for spec_id in ordered_ids {
-        if seen_ids.contains(&spec_id) {
-            continue;
-        }
+    for unit in &resolved {
+        let spec_id = ids
+            .get(&unit.key)
+            .cloned()
+            .unwrap_or_else(|| unit.key.clone());
         if let Some(only) = only_ids {
             if !only.contains(&spec_id) {
                 continue;
             }
         }
-        let file_entry = file_locations.get(&spec_id);
-        let dir_entry = dir_locations.get(&spec_id);
-
-        let (dir_name, doc_path, format, static_root) =
-            if let Some((dir_name, path, format)) = file_entry {
-                let static_root = dir_entry
-                    .map(|(_, path)| path.clone())
-                    .or_else(|| path.parent().map(|p| p.to_path_buf()))
-                    .unwrap_or_else(|| dir.to_path_buf());
-                (dir_name.clone(), path.clone(), *format, static_root)
-            } else if let Some((dir_name, path)) = dir_entry {
-                let (doc_path, format) = find_doc_file(path)?;
-                (dir_name.clone(), doc_path, format, path.clone())
-            } else {
-                continue;
-            };
-        seen_ids.insert(spec_id.clone());
+        let dir_name = unit.key.clone();
+        let doc_path = unit.doc_path.clone();
+        let format = unit.format;
+        let static_root = unit.static_root.clone();
         let source = fs::read_to_string(&doc_path)
             .with_context(|| format!("Reading spec document at {}", doc_path.display()))?;
 
@@ -5915,17 +5999,14 @@ fn extract_asciidoc_leading_title(source: &str) -> Option<String> {
 }
 
 fn extract_spec_id(name: &str) -> Option<String> {
-    lazy_static! {
-        static ref ID_RE: Regex = Regex::new(r"^(\d{4,})").unwrap();
-    }
-    ID_RE
-        .captures(name)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()))
+    // Single source of truth, shared with the package builder/reader so that
+    // `list`/`build` discovery and `push` bundling assign identical ids.
+    dossiers::bundle::extract_spec_id(name)
 }
 
 fn display_name_from_dir(dir_name: &str) -> String {
     lazy_static! {
-        static ref NAME_PREFIX_RE: Regex = Regex::new(r"^\d{4,}-").unwrap();
+        static ref NAME_PREFIX_RE: Regex = Regex::new(r"^(?:[A-Za-z]+[-_])?\d+[-_]").unwrap();
     }
 
     let cleaned = NAME_PREFIX_RE
