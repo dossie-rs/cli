@@ -31,6 +31,7 @@ use lazy_static::lazy_static;
 use maud::{html, Markup, PreEscaped};
 use metadata::{
     ExtraMetadataField, MetadataReader, MetadataValue, MetadataValueType, ProjectConfiguration,
+    TitleStrategy,
 };
 use pulldown_cmark::{
     html as md_html, CodeBlockKind, Event, Options as MdOptions, Parser, Tag, TagEnd,
@@ -6429,6 +6430,26 @@ fn validate_config_value(
                 ),
                 Some(path.display().to_string()),
             );
+        }
+    }
+
+    if let Some(raw) = raw_value
+        .get("title_strategy")
+        .or_else(|| raw_value.get("titleStrategy"))
+    {
+        match raw.as_str() {
+            Some(value) if TitleStrategy::parse(value).is_some() => {}
+            Some(value) => report.add_error(
+                format!(
+                    "title_strategy '{value}' is invalid (expected one of: {})",
+                    TitleStrategy::ACCEPTED.join(", ")
+                ),
+                Some(path.display().to_string()),
+            ),
+            None => report.add_error(
+                "title_strategy must be a string".to_string(),
+                Some(path.display().to_string()),
+            ),
         }
     }
 

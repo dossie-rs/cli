@@ -30,11 +30,50 @@ pub struct MetadataReadResult {
     pub body: String,
 }
 
+/// How a spec's display title is chosen. The producer (CLI) resolves this at
+/// bundle/push time and writes the result into the manifest, so consumers (the
+/// server) render the title verbatim and never need to know the strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TitleStrategy {
+    /// Historical behavior: document-metadata title, then the first body
+    /// heading, then the filename. A leading bullet-list metadata block
+    /// suppresses the heading so a generic `# Summary` never becomes the title.
+    #[default]
+    Auto,
+    /// The title declared in the document's own metadata — YAML frontmatter
+    /// `title:` or a leading `- title:` bullet (both alias-aware) — falling back
+    /// to the filename.
+    Metadata,
+    /// The first `#` / `=` heading in the body, falling back to the filename.
+    Heading,
+    /// Always the id-stripped filename, ignoring metadata and headings.
+    Filename,
+}
+
+impl TitleStrategy {
+    /// Parse a configured value. Returns `None` for unrecognized input so the
+    /// caller can validate; the effective default is [`TitleStrategy::Auto`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "auto" => Some(Self::Auto),
+            "metadata" => Some(Self::Metadata),
+            "heading" | "first-heading" => Some(Self::Heading),
+            "filename" | "file-name" => Some(Self::Filename),
+            _ => None,
+        }
+    }
+
+    /// The accepted config values, for validation/error messages.
+    pub const ACCEPTED: &'static [&'static str] = &["auto", "metadata", "heading", "filename"];
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectConfiguration {
     #[allow(dead_code)]
     pub name: Option<String>,
     pub title: Option<String>,
+    /// How each spec's display title is chosen (`auto` by default).
+    pub title_strategy: TitleStrategy,
     pub description: Option<String>,
     #[allow(dead_code)]
     pub repository: Option<String>,
@@ -182,14 +221,14 @@ impl MetadataReader {
             }
         }
 
-        if metadata.title.is_none() && parsed_list && !fallback_title.is_empty() {
-            metadata.title = Some(fallback_title.to_string());
-        }
-
-        if metadata.title.is_none() {
-            metadata.title = extract_leading_title(&body, &format)
-                .or_else(|| Some(fallback_title.to_string()).filter(|value| !value.is_empty()));
-        }
+        // Resolve the display title from the available sources according to the
+        // configured strategy. `metadata.title` currently holds the
+        // document-metadata title (frontmatter / leading bullet list), if any.
+        let metadata_title = metadata.title.take().filter(|t| !t.is_empty());
+        let heading_title = extract_leading_title(&body, &format).filter(|t| !t.is_empty());
+        let filename_title = Some(fallback_title.to_string()).filter(|t| !t.is_empty());
+        metadata.title =
+            self.resolve_title(metadata_title, heading_title, filename_title, parsed_list);
 
         // Keep the raw author strings (with any `<email>`) before normalization
         // strips the addresses — the producer needs them to match authors to
@@ -198,6 +237,41 @@ impl MetadataReader {
         metadata.authors = normalize_authors(metadata.authors);
 
         MetadataReadResult { metadata, body }
+    }
+
+    /// Choose the display title from the available sources, honoring the
+    /// configured [`TitleStrategy`]. The filename is always the ultimate guard,
+    /// so a spec never ends up without a title.
+    fn resolve_title(
+        &self,
+        metadata_title: Option<String>,
+        heading_title: Option<String>,
+        filename_title: Option<String>,
+        parsed_list: bool,
+    ) -> Option<String> {
+        let primary = match self.config.title_strategy {
+            TitleStrategy::Auto => {
+                if metadata_title.is_some() {
+                    metadata_title.clone()
+                } else if parsed_list {
+                    // A leading bullet-list metadata block suppresses the body
+                    // heading so a generic `# Summary` never wins; go straight
+                    // to the filename.
+                    filename_title.clone()
+                } else {
+                    heading_title.clone().or_else(|| filename_title.clone())
+                }
+            }
+            TitleStrategy::Metadata => metadata_title.clone().or_else(|| filename_title.clone()),
+            TitleStrategy::Heading => heading_title.clone().or_else(|| filename_title.clone()),
+            TitleStrategy::Filename => filename_title.clone(),
+        };
+
+        // Never emit an empty title, whatever the strategy selected.
+        primary
+            .or(filename_title)
+            .or(heading_title)
+            .or(metadata_title)
     }
 
     /// The configured extra metadata fields, so producers can resolve
@@ -558,6 +632,15 @@ impl ProjectConfiguration {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        // Unrecognized values fall back to the default (`Auto`); `dossiers check`
+        // reports them via `validate_config_value`.
+        let title_strategy = value
+            .get("title_strategy")
+            .or_else(|| value.get("titleStrategy"))
+            .and_then(JsonValue::as_str)
+            .and_then(TitleStrategy::parse)
+            .unwrap_or_default();
+
         let description = value
             .get("description")
             .and_then(JsonValue::as_str)
@@ -723,6 +806,7 @@ impl ProjectConfiguration {
         Self {
             name,
             title,
+            title_strategy,
             description,
             repository,
             subdirectory,
@@ -1241,5 +1325,101 @@ Body
         });
         let status = reader.resolve_status(None, false);
         assert_eq!(status, "PROPOSED");
+    }
+
+    fn reader_with_strategy(strategy: TitleStrategy) -> MetadataReader {
+        MetadataReader::new(ProjectConfiguration {
+            title_strategy: strategy,
+            ..ProjectConfiguration::default()
+        })
+    }
+
+    // A frontmatter doc with no `title:` whose only heading is a generic
+    // `# Summary` (the Ember case).
+    const FRONTMATTER_NO_TITLE: &str = "---\nstage: accepted\n---\n\n# Summary\n\nBody";
+    // A leading bullet-list metadata block followed by a descriptive heading
+    // (the Svelte case).
+    const LIST_THEN_HEADING: &str =
+        "- Start Date: 2024-01-01\n- Status: draft\n\n# Reactive Assignments\n\nBody";
+
+    #[test]
+    fn title_strategy_auto_preserves_heading_over_filename() {
+        let reader = reader_with_strategy(TitleStrategy::Auto);
+        let result = reader.read(FRONTMATTER_NO_TITLE, DocFormat::Markdown, "0001-my-feature");
+        // Historical behavior: the body heading wins for frontmatter docs.
+        assert_eq!(result.metadata.title.as_deref(), Some("Summary"));
+    }
+
+    #[test]
+    fn title_strategy_auto_suppresses_heading_after_bullet_list() {
+        let reader = reader_with_strategy(TitleStrategy::Auto);
+        let result = reader.read(LIST_THEN_HEADING, DocFormat::Markdown, "0001-reactive");
+        // A leading bullet list suppresses the heading, so the filename wins.
+        assert_eq!(result.metadata.title.as_deref(), Some("0001-reactive"));
+    }
+
+    #[test]
+    fn title_strategy_filename_ignores_generic_heading() {
+        let reader = reader_with_strategy(TitleStrategy::Filename);
+        let result = reader.read(FRONTMATTER_NO_TITLE, DocFormat::Markdown, "0001-my-feature");
+        assert_eq!(result.metadata.title.as_deref(), Some("0001-my-feature"));
+    }
+
+    #[test]
+    fn title_strategy_heading_recovers_title_after_bullet_list() {
+        let reader = reader_with_strategy(TitleStrategy::Heading);
+        let result = reader.read(LIST_THEN_HEADING, DocFormat::Markdown, "0001-reactive");
+        assert_eq!(
+            result.metadata.title.as_deref(),
+            Some("Reactive Assignments")
+        );
+    }
+
+    #[test]
+    fn title_strategy_heading_falls_back_to_filename_without_heading() {
+        let reader = reader_with_strategy(TitleStrategy::Heading);
+        let result = reader.read(
+            "Just body text, no heading.",
+            DocFormat::Markdown,
+            "0007-thing",
+        );
+        assert_eq!(result.metadata.title.as_deref(), Some("0007-thing"));
+    }
+
+    #[test]
+    fn title_strategy_metadata_uses_frontmatter_then_filename() {
+        let reader = reader_with_strategy(TitleStrategy::Metadata);
+        let with_title = reader.read(
+            "---\ntitle: Real Title\n---\n\n# Heading\n\nBody",
+            DocFormat::Markdown,
+            "0001-x",
+        );
+        assert_eq!(with_title.metadata.title.as_deref(), Some("Real Title"));
+
+        // No metadata title → filename, never the heading.
+        let without_title =
+            reader.read(FRONTMATTER_NO_TITLE, DocFormat::Markdown, "0001-my-feature");
+        assert_eq!(
+            without_title.metadata.title.as_deref(),
+            Some("0001-my-feature")
+        );
+    }
+
+    #[test]
+    fn title_strategy_parse_accepts_known_values_and_rejects_others() {
+        assert_eq!(TitleStrategy::parse("auto"), Some(TitleStrategy::Auto));
+        assert_eq!(
+            TitleStrategy::parse("FILENAME"),
+            Some(TitleStrategy::Filename)
+        );
+        assert_eq!(
+            TitleStrategy::parse("first_heading"),
+            Some(TitleStrategy::Heading)
+        );
+        assert_eq!(
+            TitleStrategy::parse("metadata"),
+            Some(TitleStrategy::Metadata)
+        );
+        assert_eq!(TitleStrategy::parse("nonsense"), None);
     }
 }
