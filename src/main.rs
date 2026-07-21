@@ -6652,8 +6652,16 @@ fn discover_specs_for_check(input_root: &Path) -> (Vec<LintSpec>, CategoryReport
                 .map(|(_, path, _, _)| path.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            report.add_error(
-                format!("Duplicate specification ID {} in {}", spec_id, paths),
+            // Not an error: `build`/`list`/`push` keep each colliding spec
+            // under its full name (see `report_id_collisions`), so `check`
+            // agrees and warns rather than failing the run.
+            report.add_warning(
+                format!(
+                    "{} specifications share the numeric id {} ({}); keeping each under its full name so none is dropped",
+                    entries.len(),
+                    spec_id,
+                    paths
+                ),
                 None,
             );
         }
