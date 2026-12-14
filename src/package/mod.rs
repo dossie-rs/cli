@@ -422,3 +422,179 @@ pub fn empty_to_none(s: String) -> Option<String> {
         Some(s)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git2::{IndexAddOption, Repository, Signature, Time};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "dossiers-package-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn commit_all(repo: &Repository, sig: &Signature, message: &str) -> String {
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let parents: Vec<&git2::Commit> = parent.iter().collect();
+        repo.commit(Some("HEAD"), sig, sig, message, &tree, &parents)
+            .unwrap()
+            .to_string()
+    }
+
+    fn utc(secs: i64) -> chrono::DateTime<Utc> {
+        Utc.timestamp_opt(secs, 0).single().unwrap()
+    }
+
+    #[test]
+    fn build_package_from_git_checkout_without_github() {
+        const T1: i64 = 1_700_000_000;
+        const T2: i64 = 1_710_000_000;
+
+        let root = temp_dir("checkout");
+        let repo = Repository::init(&root).unwrap();
+        fs::write(
+            root.join("dossiers.toml"),
+            "title = \"Fixture\"\nsubdirectory = \"specs\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("specs/0001-alpha")).unwrap();
+        fs::write(
+            root.join("specs/0001-alpha/README.md"),
+            "# Alpha Title\n\nBody.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("specs/0002-beta.md"),
+            "---\ntitle: Beta Title\nstatus: ACCEPTED\n---\nBody.\n",
+        )
+        .unwrap();
+        let alice = Signature::new("Alice", "alice@example.com", &Time::new(T1, 0)).unwrap();
+        commit_all(&repo, &alice, "add specs");
+        fs::write(
+            root.join("specs/0002-beta.md"),
+            "---\ntitle: Beta Title\nstatus: ACCEPTED\n---\nBody, revised.\n",
+        )
+        .unwrap();
+        let bob = Signature::new("Bob", "bob@example.com", &Time::new(T2, 0)).unwrap();
+        let head = commit_all(&repo, &bob, "revise beta");
+
+        // An untracked symlink to a file outside the checkout must not leak.
+        let outside = temp_dir("outside");
+        fs::write(outside.join("secret.txt"), "TOP SECRET").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.join("secret.txt"),
+                root.join("specs/0001-alpha/leak.txt"),
+            )
+            .unwrap();
+        }
+
+        let opts = BuildOptions {
+            github: GithubSource::Disabled,
+            ..BuildOptions::new(&root)
+        };
+        // Exercise it the way the server does: off the main thread.
+        let built = std::thread::spawn(move || build_package(&opts))
+            .join()
+            .unwrap()
+            .expect("package builds");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+
+        let manifest = &built.package.manifest;
+        assert_eq!(manifest.commit.as_deref(), Some(head.as_str()));
+        assert!(manifest.branch.as_deref().is_some_and(|b| !b.is_empty()));
+        assert!(matches!(manifest.source, SourceMode::Push));
+        assert!(built.package.pr_changes.is_empty());
+        assert!(built
+            .package
+            .project_config
+            .as_deref()
+            .is_some_and(|bytes| bytes.starts_with(b"title = \"Fixture\"")));
+
+        let ids: Vec<&str> = manifest.specs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["0001", "0002"]);
+        let titles: Vec<&str> = manifest.specs.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, vec!["Alpha Title", "Beta Title"]);
+
+        // Dates come from git history: creation from the adding commit, last
+        // update from the most recent commit touching the spec.
+        let alpha = &manifest.specs[0];
+        assert_eq!(alpha.created, Some(utc(T1)));
+        assert_eq!(alpha.updated, Some(utc(T1)));
+        assert_eq!(alpha.authors, vec!["Alice"]);
+        let beta = &manifest.specs[1];
+        assert_eq!(beta.created, Some(utc(T1)));
+        assert_eq!(beta.updated, Some(utc(T2)));
+        assert_eq!(beta.status, "ACCEPTED");
+
+        let mainline = &built.package.mainline.specs;
+        assert_eq!(mainline.len(), 2);
+        assert!(mainline[0].assets.is_empty(), "symlink was packaged");
+        #[cfg(unix)]
+        assert_eq!(
+            built
+                .warnings
+                .iter()
+                .filter(|w| w.contains("skipping symlink"))
+                .count(),
+            1,
+            "{:?}",
+            built.warnings
+        );
+    }
+
+    #[test]
+    fn confined_build_rejects_spec_dir_outside_project_root() {
+        let root = temp_dir("confined");
+        let outside = temp_dir("confined-outside");
+        fs::write(outside.join("0001-x.md"), "# X\n").unwrap();
+        fs::write(
+            root.join("dossiers.toml"),
+            format!("subdirectory = \"{}\"\n", outside.display()),
+        )
+        .unwrap();
+
+        let unconfined = BuildOptions {
+            github: GithubSource::Disabled,
+            ..BuildOptions::new(&root)
+        };
+        let confined = BuildOptions {
+            confine_to_project_root: true,
+            ..unconfined.clone()
+        };
+        let unconfined_result = build_package(&unconfined);
+        let confined_result = build_package(&confined);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+
+        assert!(unconfined_result.is_ok());
+        let err = confined_result.expect_err("escaping spec dir is rejected");
+        assert!(
+            err.to_string().contains("outside the project root"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn build_options_are_send() {
+        fn assert_send<T: Send + 'static>() {}
+        assert_send::<BuildOptions>();
+        assert_send::<BuiltPackage>();
+    }
+}
