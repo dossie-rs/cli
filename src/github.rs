@@ -45,14 +45,37 @@ pub struct GithubFile {
     pub previous_filename: Option<String>,
 }
 
+/// Base URL of the public GitHub REST API.
+pub const DEFAULT_API_URL: &str = "https://api.github.com";
+
 #[derive(Clone)]
 pub struct GithubClient {
     client: Client,
     repo: GithubRepo,
+    /// REST API base (no trailing slash), e.g. `https://api.github.com` or a
+    /// GitHub Enterprise Server `https://ghe.example/api/v3`.
+    api_base: String,
+}
+
+impl GithubRepo {
+    pub fn new(owner: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            owner: owner.into(),
+            name: name.into(),
+        }
+    }
 }
 
 impl GithubClient {
+    /// A client for `repo` against the public GitHub API.
     pub fn new(repo: GithubRepo, token: &str) -> Result<Self> {
+        Self::with_api_url(repo, token, None)
+    }
+
+    /// A client for `repo` against `api_url` (`None` → [`DEFAULT_API_URL`]).
+    /// Every repository request the client makes is rooted at that base, so it
+    /// can target a GitHub Enterprise Server or a mock in tests.
+    pub fn with_api_url(repo: GithubRepo, token: &str, api_url: Option<&str>) -> Result<Self> {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static("dossiers-cli"));
         headers.insert(
@@ -70,7 +93,18 @@ impl GithubClient {
             .build()
             .context("building GitHub client")?;
 
-        Ok(Self { client, repo })
+        let api_base = api_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(DEFAULT_API_URL)
+            .trim_end_matches('/')
+            .to_string();
+
+        Ok(Self {
+            client,
+            repo,
+            api_base,
+        })
     }
 
     pub fn repo(&self) -> &GithubRepo {
@@ -211,7 +245,8 @@ impl GithubClient {
 
     fn api_url(&self, path: &str) -> String {
         format!(
-            "https://api.github.com/repos/{}/{}/{}",
+            "{}/repos/{}/{}/{}",
+            self.api_base,
             self.repo.owner,
             self.repo.name,
             path.trim_start_matches('/')
@@ -362,4 +397,32 @@ fn parse_timestamp(raw: &str) -> i64 {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.timestamp_millis())
         .unwrap_or_else(|_| Utc::now().timestamp_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_url_defaults_to_public_github() {
+        let client = GithubClient::new(GithubRepo::new("acme", "specs"), "t").unwrap();
+        assert_eq!(
+            client.api_url("pulls"),
+            "https://api.github.com/repos/acme/specs/pulls"
+        );
+    }
+
+    #[test]
+    fn api_url_honors_custom_base() {
+        let client = GithubClient::with_api_url(
+            GithubRepo::new("acme", "specs"),
+            "t",
+            Some("http://127.0.0.1:9999/api/v3/"),
+        )
+        .unwrap();
+        assert_eq!(
+            client.api_url("/pulls/1/files"),
+            "http://127.0.0.1:9999/api/v3/repos/acme/specs/pulls/1/files"
+        );
+    }
 }
