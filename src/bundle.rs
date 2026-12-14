@@ -389,7 +389,21 @@ impl Package {
     /// silently ignored. Inside each spec directory, all files (including
     /// nested subdirectories) are included; hidden files (names starting with
     /// `.`) are skipped.
+    ///
+    /// Symlinks (to files or directories) are never followed: a checkout could
+    /// otherwise publish arbitrary host files (e.g. `/proc/self/environ`) as
+    /// spec assets. Use [`Package::mainline_from_directory_with_warnings`] to
+    /// learn which entries were skipped.
     pub fn mainline_from_directory(specs_dir: &Path) -> Result<Mainline, BundleError> {
+        Self::mainline_from_directory_with_warnings(specs_dir, &mut Vec::new())
+    }
+
+    /// [`Package::mainline_from_directory`], recording a warning for every
+    /// skipped symlink.
+    pub fn mainline_from_directory_with_warnings(
+        specs_dir: &Path,
+        warnings: &mut Vec<String>,
+    ) -> Result<Mainline, BundleError> {
         if !specs_dir.is_dir() {
             return Err(BundleError::Invalid(format!(
                 "{} is not a directory",
@@ -408,9 +422,15 @@ impl Package {
                 continue;
             }
             let path = entry.path();
-            if path.is_dir() {
+            // `DirEntry::file_type` does not follow symlinks.
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                warnings.push(skipped_symlink_warning(&path));
+                continue;
+            }
+            if file_type.is_dir() {
                 sources.push((name, SpecSource::Dir(path)));
-            } else if path.is_file() && DocFormat::from_extension(&name).is_some() {
+            } else if file_type.is_file() && DocFormat::from_extension(&name).is_some() {
                 // Use the file stem as the directory name so `0001-name.md`
                 // becomes spec `0001-name` with source `0001-name.md`.
                 let dir_name = path
@@ -424,7 +444,9 @@ impl Package {
         sources.sort_by(|a, b| a.0.cmp(&b.0));
         for (dir_name, source) in sources {
             match source {
-                SpecSource::Dir(dir_path) => visit_spec_dir(&dir_path, &dir_name, &mut entries)?,
+                SpecSource::Dir(dir_path) => {
+                    visit_spec_dir(&dir_path, &dir_name, &mut entries, warnings)?
+                }
                 SpecSource::File { name, path } => {
                     let bytes = fs::read(&path)?;
                     entries.push((format!("{dir_name}/{name}"), bytes));
@@ -707,27 +729,38 @@ fn visit_spec_dir(
     dir: &Path,
     in_zip_prefix: &str,
     out: &mut Vec<(String, Vec<u8>)>,
+    warnings: &mut Vec<String>,
 ) -> Result<(), BundleError> {
-    let mut subentries: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut subentries: Vec<(String, std::path::PathBuf, fs::FileType)> = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
         }
-        subentries.push((name, entry.path()));
+        subentries.push((name, entry.path(), entry.file_type()?));
     }
     subentries.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, path) in subentries {
+    for (name, path, file_type) in subentries {
         let zip_path = format!("{in_zip_prefix}/{name}");
-        if path.is_dir() {
-            visit_spec_dir(&path, &zip_path, out)?;
-        } else if path.is_file() {
+        if file_type.is_symlink() {
+            warnings.push(skipped_symlink_warning(&path));
+        } else if file_type.is_dir() {
+            visit_spec_dir(&path, &zip_path, out, warnings)?;
+        } else if file_type.is_file() {
             let bytes = fs::read(&path)?;
             out.push((zip_path, bytes));
         }
     }
     Ok(())
+}
+
+/// The warning recorded when packaging skips a symlink.
+pub fn skipped_symlink_warning(path: &Path) -> String {
+    format!(
+        "Warning: skipping symlink {} (symlinks are not followed when packaging)",
+        path.display()
+    )
 }
 
 /// Extract the numeric spec id from a directory name or file stem.
@@ -1004,6 +1037,43 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp specs dir");
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mainline_from_directory_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_specs_dir("symlinks");
+        let outside = temp_specs_dir("symlinks-outside");
+        fs::write(outside.join("secret.txt"), b"TOP SECRET").unwrap();
+        fs::create_dir_all(outside.join("0003-elsewhere")).unwrap();
+        fs::write(outside.join("0003-elsewhere/spec.md"), b"# Elsewhere\n").unwrap();
+
+        let spec = dir.join("0001-real");
+        fs::create_dir_all(&spec).unwrap();
+        fs::write(spec.join("spec.md"), b"# Real\n").unwrap();
+        fs::write(spec.join("diagram.png"), b"png").unwrap();
+        // A symlinked file and a symlinked directory inside a spec dir ...
+        symlink(outside.join("secret.txt"), spec.join("leak.txt")).unwrap();
+        symlink(&outside, spec.join("linked-dir")).unwrap();
+        // ... and symlinked specs at the top level (directory and flat file).
+        symlink(outside.join("0003-elsewhere"), dir.join("0003-elsewhere")).unwrap();
+        symlink(outside.join("secret.txt"), dir.join("0004-flat.md")).unwrap();
+
+        let mut warnings = Vec::new();
+        let mainline = Package::mainline_from_directory_with_warnings(&dir, &mut warnings).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+
+        assert_eq!(mainline.specs.len(), 1, "only the real spec is packaged");
+        let real = &mainline.specs[0];
+        assert_eq!(real.id, "0001");
+        let asset_paths: Vec<&str> = real.assets.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(asset_paths, vec!["diagram.png"]);
+        assert!(real.assets.iter().all(|a| a.bytes != b"TOP SECRET"));
+        assert_eq!(warnings.len(), 4, "one warning per symlink: {warnings:?}");
+        assert!(warnings.iter().all(|w| w.contains("skipping symlink")));
     }
 
     #[test]

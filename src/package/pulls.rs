@@ -552,13 +552,15 @@ fn load_baseline_source(
     spec_dir_rel: &Path,
 ) -> Option<(String, crate::bundle::DocFormat, Vec<u8>)> {
     let local = spec_root.join(spec_dir_rel);
-    if local.is_file() {
+    // Symlinks are never followed (`symlink_metadata` does not traverse them).
+    let file_type = fs::symlink_metadata(&local).ok()?.file_type();
+    if file_type.is_file() {
         let name = local.file_name().and_then(|n| n.to_str())?.to_string();
         let format = bundle_format_from_path(&name)?;
         let bytes = fs::read(&local).ok()?;
         return Some((name, format, bytes));
     }
-    if local.is_dir() {
+    if file_type.is_dir() {
         let (doc_path, local_format) = find_doc_file(&local).ok()?;
         let within = doc_path
             .strip_prefix(&local)
