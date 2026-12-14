@@ -246,7 +246,15 @@ pub fn load_specs_from_directory(
             continue;
         }
 
-        if path.is_dir() {
+        // Never follow symlinks (`DirEntry::file_type` does not): packaging
+        // must not read files from outside the checkout.
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            warnings.push(crate::bundle::skipped_symlink_warning(&path));
+            continue;
+        }
+
+        if file_type.is_dir() {
             let unit = units.entry(name.clone()).or_insert_with(|| {
                 unit_order.push(name.clone());
                 Unit {
@@ -258,7 +266,7 @@ pub fn load_specs_from_directory(
             continue;
         }
 
-        if path.is_file() {
+        if file_type.is_file() {
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())

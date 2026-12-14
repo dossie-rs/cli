@@ -385,7 +385,8 @@ pub fn find_doc_file(dir: &Path) -> Result<(PathBuf, DocFormat)> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
+        // Regular files only: symlinks are never followed.
+        if !entry.file_type()?.is_file() {
             continue;
         }
         let ext = path

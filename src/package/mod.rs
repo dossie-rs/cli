@@ -198,6 +198,7 @@ pub fn build_package_with_warnings(
     opts: &BuildOptions,
     warnings: &mut Vec<String>,
 ) -> Result<Package> {
+    let first_warning = warnings.len();
     let project_root = opts.project_root.as_path();
     let config_path = opts.config_path.as_ref().map(|p| project_root.join(p));
     let config_path = config_path.as_deref();
@@ -232,7 +233,7 @@ pub fn build_package_with_warnings(
         .or_else(|| git_repo.as_ref().and_then(|r| r.head_commit_sha()))
         .unwrap_or_default();
 
-    let mainline = Package::mainline_from_directory(&resolved_input)
+    let mainline = Package::mainline_from_directory_with_warnings(&resolved_input, warnings)
         .with_context(|| format!("scanning specs at {}", resolved_input.display()))?;
     if mainline.specs.is_empty() {
         bail!("no specifications found at {}", resolved_input.display());
@@ -250,6 +251,9 @@ pub fn build_package_with_warnings(
         &opts.github,
         warnings,
     )?;
+    // The snapshot and the metadata scan both report a skipped top-level
+    // symlink; keep one copy of each message.
+    dedup_from(warnings, first_warning);
 
     let pr_changes = if !opts.include_prs {
         Vec::new()
@@ -284,6 +288,19 @@ pub fn build_package_with_warnings(
         mainline,
         pr_changes,
     })
+}
+
+/// Drop repeated messages in `warnings[start..]`, keeping first occurrences.
+fn dedup_from(warnings: &mut Vec<String>, start: usize) {
+    let mut seen = HashSet::new();
+    let mut index = start;
+    while index < warnings.len() {
+        if seen.insert(warnings[index].clone()) {
+            index += 1;
+        } else {
+            warnings.remove(index);
+        }
+    }
 }
 
 /// Fail unless `path` (after resolving symlinks) lies inside `root`.
