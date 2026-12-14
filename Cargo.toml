@@ -15,17 +15,25 @@ exclude = ["/npm"]
 [[bin]]
 name = "dossiers"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The `dossiers` binary: the preview server, static site generator, and CLI
+# argument parsing. Library users (e.g. the Dossiers server, which only needs
+# `dossiers::package`) depend on the crate with `default-features = false`.
+cli = ["dep:actix-files", "dep:actix-web", "dep:clap", "dep:maud"]
 
 [dependencies]
-actix-files = "0.6"
-actix-web = "4"
+actix-files = { version = "0.6", optional = true }
+actix-web = { version = "4", optional = true }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 lazy_static = "1"
 md5 = "0.7"
-maud = { version = "0.25", features = ["actix-web"] }
+maud = { version = "0.25", features = ["actix-web"], optional = true }
 pulldown-cmark = { version = "0.10", default-features = false, features = ["html"] }
 asciidoc-parser = "0.14"
 regex = "1"
