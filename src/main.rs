@@ -1,46 +1,38 @@
-use std::any::Any;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fmt::Write;
 use std::fs::{self, File};
-use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-mod highlight;
-mod metadata;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use actix_files::Files;
 use actix_web::{rt::task, web, App, HttpResponse, HttpServer, Responder};
 use anyhow::{anyhow, bail, Context, Result};
-use asciidoc_parser::{
-    attributes::Attrlist,
-    blocks::{
-        Block as AsciidocBlock, Break as AsciidocBreak, BreakType, CompoundDelimitedBlock,
-        IsBlock as _, MediaBlock, MediaType, RawDelimitedBlock, SectionBlock, SimpleBlock,
-        SimpleBlockStyle,
-    },
-    document::Document as AsciidocDocument,
-    Parser as AsciidocParser,
-};
-use chrono::{Local, NaiveDate, TimeZone, Utc};
+use chrono::{Local, TimeZone, Utc};
 use clap::{Parser as ClapParser, Subcommand};
-use dossiers::git_utils::{open_git_repository, GitTimestampCache};
+use dossiers::document::{
+    display_name_from_dir, find_doc_file, normalize_authors, parse_date, strip_frontmatter,
+    DocFormat, Link,
+};
+use dossiers::git_utils::open_git_repository;
 use dossiers::github::{parse_github_repo, GithubClient, GithubFile, GithubPull};
+use dossiers::highlight;
+use dossiers::metadata::{ExtraMetadataField, MetadataReader, ProjectConfiguration, TitleStrategy};
+use dossiers::package::pulls::{
+    gather_pr_changes_for_package, relative_to, relative_to_spec_root, SpecTarget,
+};
+use dossiers::package::{build_spec_index, GithubSource};
+use dossiers::render::{collect_doc_assets, render_plaintext, DocRenderer, RenderError};
+use dossiers::specs::{
+    extract_spec_id, file_timestamps, metadata_extra_to_json, parse_toml_config,
+    resolve_config_path, resolve_meta_fields, resolve_meta_links, LoadResult, SpecDocument,
+    StaticMount,
+};
 use lazy_static::lazy_static;
 use maud::{html, Markup, PreEscaped};
-use metadata::{
-    ExtraMetadataField, MetadataReader, MetadataValue, MetadataValueType, ProjectConfiguration,
-    TitleStrategy,
-};
-use pulldown_cmark::{
-    html as md_html, CodeBlockKind, Event, Options as MdOptions, Parser, Tag, TagEnd,
-};
+use pulldown_cmark::{Options as MdOptions, Parser, Tag};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
-use thiserror::Error;
-use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
 const EMBEDDED_CSS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/global.css"));
@@ -94,64 +86,11 @@ struct GeneratedSpec {
     format: String,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum DocFormat {
-    Asciidoc,
-    Markdown,
-}
-
-#[derive(Debug, Clone)]
-struct SpecDocument {
-    id: String,
-    dir_name: String,
-    title: String,
-    status: String,
-    created: Option<i64>,
-    updated: Option<i64>,
-    authors: Vec<String>,
-    /// Rich author identities (name + avatar + profile) for rendering. Resolved
-    /// locally (Gravatar / GitHub-noreply) during load; the push path
-    /// re-resolves from `author_seeds` with GitHub for the wire package.
-    authors_meta: Vec<dossiers::bundle::Author>,
-    /// Resolution inputs (name + email + addition-commit SHA) behind
-    /// `authors_meta`, kept so the push path can upgrade avatars to linked
-    /// GitHub accounts.
-    author_seeds: Vec<dossiers::authors::AuthorSeed>,
-    links: Vec<Link>,
-    updated_sort: i64,
-    extra: HashMap<String, Value>,
-    source: String,
-    format: DocFormat,
-    listed: bool,
-    revision_of: Option<String>,
-    pr_number: Option<u64>,
-}
-
 #[derive(Debug, Clone)]
 struct StatusSummary {
     name: String,
     slug: String,
     count: usize,
-}
-
-#[derive(Debug)]
-struct PendingSpec {
-    id: String,
-    dir_name: String,
-    title: String,
-    status: Option<String>,
-    authors: Vec<String>,
-    /// Raw author strings (with `<email>`) as declared in frontmatter, for
-    /// avatar resolution; empty when the spec declares no authors.
-    raw_authors: Vec<String>,
-    links: Vec<Link>,
-    extra: HashMap<String, Value>,
-    body: String,
-    format: DocFormat,
-    meta_created: Option<i64>,
-    meta_updated: Option<i64>,
-    git_paths: Vec<PathBuf>,
-    doc_path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -456,19 +395,12 @@ impl AppState {
     }
 }
 
-type StaticMount = (String, PathBuf);
-
 #[derive(Clone)]
 struct RevisionLink {
     pr_number: u64,
     status: String,
     updated: Option<i64>,
     href: String,
-}
-
-struct LoadResult {
-    specs: Vec<SpecDocument>,
-    static_mounts: Vec<StaticMount>,
 }
 
 #[derive(Clone)]
@@ -499,352 +431,6 @@ impl ReloadableAppState {
     }
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-struct ParsedMetadata {
-    title: String,
-    status: String,
-    created: Option<i64>,
-    updated: Option<i64>,
-    authors: Vec<String>,
-    links: Vec<Link>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug)]
-struct ParsedDoc {
-    metadata: ParsedMetadata,
-    body: String,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, Default)]
-struct Link {
-    label: String,
-    href: String,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum FrontmatterAuthors {
-    Single(String),
-    List(Vec<String>),
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(default)]
-struct Frontmatter {
-    title: Option<String>,
-    status: Option<String>,
-    created: Option<String>,
-    updated: Option<String>,
-    authors: Option<FrontmatterAuthors>,
-    links: Option<HashMap<String, String>>,
-}
-
-impl FrontmatterAuthors {
-    #[allow(dead_code)]
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            FrontmatterAuthors::Single(value) => vec![value],
-            FrontmatterAuthors::List(values) => values,
-        }
-    }
-}
-
-#[allow(dead_code)]
-fn parse_doc_metadata(source: &str, format: &DocFormat, fallback_title: &str) -> ParsedMetadata {
-    let mut status = "DRAFT".to_string();
-    let mut created = None;
-    let mut updated = None;
-    let mut authors = Vec::new();
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with(':') {
-            continue;
-        }
-        let rest = &trimmed[1..];
-        let Some((key, raw_value)) = rest.split_once(':') else {
-            continue;
-        };
-        let value = raw_value.trim();
-        match key.to_lowercase().as_str() {
-            "status" => {
-                if !value.is_empty() {
-                    status = value.to_string();
-                }
-            }
-            "created" => {
-                created = parse_date(value);
-            }
-            "updated" | "date" => {
-                updated = parse_date(value);
-            }
-            "author" | "authors" if !value.is_empty() => {
-                authors.extend(
-                    value
-                        .split([',', ';'])
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string()),
-                );
-            }
-            _ => {}
-        }
-    }
-
-    let title = extract_leading_title(source, format).unwrap_or_else(|| fallback_title.to_string());
-
-    ParsedMetadata {
-        title,
-        status,
-        created,
-        updated,
-        authors: normalize_authors(authors),
-        links: Vec::new(),
-    }
-}
-
-fn parse_markdown_frontmatter(source: &str) -> Option<(Frontmatter, String)> {
-    let mut lines = source.split_inclusive('\n');
-    let first_line = lines.next()?;
-    if first_line.trim() != "---" {
-        return None;
-    }
-
-    let mut frontmatter_block = String::new();
-    let mut consumed = first_line.len();
-
-    for line in lines {
-        consumed += line.len();
-        if line.trim() == "---" {
-            let frontmatter: Frontmatter = parse_frontmatter_block(&frontmatter_block);
-            let body = source.get(consumed..).unwrap_or("").to_string();
-            return Some((frontmatter, body));
-        }
-        frontmatter_block.push_str(line);
-    }
-
-    None
-}
-
-fn parse_frontmatter_block(block: &str) -> Frontmatter {
-    serde_yaml::from_str(block).unwrap_or_else(|_| {
-        let cleaned = sanitize_frontmatter_block(block);
-        serde_yaml::from_str(&cleaned).unwrap_or_default()
-    })
-}
-
-fn sanitize_frontmatter_block(block: &str) -> String {
-    lazy_static! {
-        static ref BARE_DASH_VALUE: Regex = Regex::new(r"^(\s*[^:#]+:\s*)-\s*$").unwrap();
-    }
-
-    block
-        .lines()
-        .map(|line| {
-            if let Some(prefix) = BARE_DASH_VALUE
-                .captures(line)
-                .and_then(|caps| caps.get(1).map(|m| m.as_str()))
-            {
-                format!("{prefix}\"\"")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn strip_frontmatter(source: &str, format: &DocFormat) -> String {
-    match format {
-        DocFormat::Markdown => parse_markdown_frontmatter(source)
-            .map(|(_, body)| body)
-            .unwrap_or_else(|| source.to_string()),
-        DocFormat::Asciidoc => source.to_string(),
-    }
-}
-
-#[allow(dead_code)]
-fn parse_doc(source: &str, format: &DocFormat, fallback_title: &str) -> ParsedDoc {
-    if let DocFormat::Markdown = format {
-        if let Some((frontmatter, body)) = parse_markdown_frontmatter(source) {
-            let links = frontmatter
-                .links
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(label, href)| {
-                    let trimmed_href = href.trim();
-                    let trimmed_label = label.trim();
-                    if trimmed_href.is_empty() || trimmed_label.is_empty() {
-                        None
-                    } else {
-                        Some(Link {
-                            label: trimmed_label.to_string(),
-                            href: trimmed_href.to_string(),
-                        })
-                    }
-                })
-                .collect::<Vec<_>>();
-
-            let leading_title = extract_leading_title(&body, format);
-            let frontmatter_title = frontmatter
-                .title
-                .map(|title| title.trim().to_string())
-                .filter(|title| !title.is_empty());
-
-            let metadata = ParsedMetadata {
-                title: leading_title
-                    .or(frontmatter_title)
-                    .unwrap_or_else(|| fallback_title.to_string()),
-                status: frontmatter.status.unwrap_or_else(|| "DRAFT".to_string()),
-                created: frontmatter.created.as_deref().and_then(parse_date),
-                updated: frontmatter.updated.as_deref().and_then(parse_date),
-                authors: normalize_authors(
-                    frontmatter
-                        .authors
-                        .map(FrontmatterAuthors::into_vec)
-                        .unwrap_or_default(),
-                ),
-                links,
-            };
-            return ParsedDoc { metadata, body };
-        }
-    }
-
-    let metadata = parse_doc_metadata(source, format, fallback_title);
-    ParsedDoc {
-        metadata,
-        body: source.to_string(),
-    }
-}
-
-fn normalize_authors<I>(authors: I) -> Vec<String>
-where
-    I: IntoIterator<Item = String>,
-{
-    lazy_static! {
-        static ref EMAIL_RE: Regex = Regex::new(r"(?i)\s*<[^>]+>").unwrap();
-    }
-
-    authors
-        .into_iter()
-        .filter_map(|author| {
-            let cleaned = EMAIL_RE.replace_all(author.trim(), "").trim().to_string();
-            if cleaned.is_empty() {
-                None
-            } else {
-                Some(cleaned)
-            }
-        })
-        .collect()
-}
-
-fn metadata_extra_to_json(map: &HashMap<String, MetadataValue>) -> HashMap<String, Value> {
-    map.iter()
-        .filter_map(|(k, v)| metadata_value_to_json(v).map(|vv| (k.clone(), vv)))
-        .collect()
-}
-
-fn metadata_value_to_json(value: &MetadataValue) -> Option<Value> {
-    match value {
-        MetadataValue::String(s) => Some(Value::String(s.clone())),
-        MetadataValue::Number(n) => Number::from_f64(*n).map(Value::Number),
-        MetadataValue::Boolean(b) => Some(Value::Bool(*b)),
-        MetadataValue::Markdown(html) => Some(Value::String(html.clone())),
-    }
-}
-
-fn display_extra_value(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.trim().to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => {
-            if *b {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-/// Resolve a document's outbound `links:` into render-ready wire rows, dropping
-/// entries missing a label or href.
-fn resolve_meta_links(links: &[Link]) -> Vec<dossiers::bundle::MetaLink> {
-    links
-        .iter()
-        .filter(|link| !link.label.trim().is_empty() && !link.href.trim().is_empty())
-        .map(|link| dossiers::bundle::MetaLink {
-            label: link.label.clone(),
-            href: link.href.clone(),
-        })
-        .collect()
-}
-
-/// Resolve the configured extra metadata fields against a spec's `extra` map
-/// into render-ready wire rows. Mirrors the display logic used by the static
-/// site renderer so producers and consumers agree on labels, links, and which
-/// values are pre-rendered HTML.
-fn resolve_meta_fields(
-    extra: &HashMap<String, Value>,
-    fields: &[ExtraMetadataField],
-) -> Vec<dossiers::bundle::MetaField> {
-    fields
-        .iter()
-        .filter_map(|field| {
-            extra.get(&field.name).map(|value| {
-                let label = field
-                    .display_name
-                    .as_ref()
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| field.name.clone());
-                let html = field.type_hint == MetadataValueType::Markdown;
-                let href = match (&field.link_format, value, field.type_hint) {
-                    // `link_format` builds a URL from a bare value (e.g. an id),
-                    // so the value is percent-encoded into the template.
-                    (Some(fmt), Value::String(raw), MetadataValueType::String)
-                        if !raw.is_empty() =>
-                    {
-                        Some(fmt.replace("{value}", &url_escape_component(raw)))
-                    }
-                    // A `url`-typed value is already a full URL — link to it verbatim.
-                    (_, Value::String(raw), MetadataValueType::Url) if !raw.is_empty() => {
-                        Some(raw.clone())
-                    }
-                    _ => None,
-                };
-                dossiers::bundle::MetaField {
-                    label,
-                    value: display_extra_value(value),
-                    href,
-                    html,
-                }
-            })
-        })
-        .filter(|field| !field.value.is_empty())
-        .collect()
-}
-
-fn url_escape_component(raw: &str) -> String {
-    const UNRESERVED: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
-    let mut encoded = String::new();
-    for ch in raw.chars() {
-        if UNRESERVED.contains(ch) {
-            encoded.push(ch);
-        } else {
-            let mut buf = [0u8; 4];
-            for byte in ch.encode_utf8(&mut buf).as_bytes() {
-                encoded.push_str(&format!("%{:02X}", byte));
-            }
-        }
-    }
-    encoded
-}
-
 fn load_specs_from_json(path: &Path, _config: &ProjectConfiguration) -> Result<LoadResult> {
     let raw_specs: Vec<GeneratedSpec> = serde_json::from_reader(
         File::open(path).with_context(|| format!("Opening {}", path.display()))?,
@@ -865,401 +451,20 @@ fn load_specs_from_json(path: &Path, _config: &ProjectConfiguration) -> Result<L
     })
 }
 
-/// Warn when several spec names collapsed to the same numeric id and were kept
-/// under their full names instead of one silently overwriting the others.
-fn report_id_collisions(names: &[&str], ids: &std::collections::BTreeMap<String, String>) {
-    use std::collections::BTreeMap;
-    let mut collisions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for key in names {
-        if let Some(numeric) = extract_spec_id(key) {
-            let assigned = ids.get(*key).cloned().unwrap_or_default();
-            if assigned != numeric {
-                collisions
-                    .entry(numeric)
-                    .or_default()
-                    .push((*key).to_string());
-            }
-        }
-    }
-    for (numeric, names) in &collisions {
-        eprintln!(
-            "Warning: {} specs share the numeric id {numeric} ({}); keeping each under its full name so none is dropped.",
-            names.len(),
-            names.join(", ")
-        );
-    }
-}
-
-fn load_specs_from_directory(
-    dir: &Path,
-    project_config: &ProjectConfiguration,
-    // When `Some`, only these spec ids are loaded (an incremental sync scans
-    // just the changed specs). When `git_base` is `Some`, timestamps are derived
-    // from the bounded `base..HEAD` range instead of walking full history.
-    only_ids: Option<&HashSet<String>>,
-    git_base: Option<&str>,
-) -> Result<LoadResult> {
-    if !dir.is_dir() {
-        bail!("Provided path is not a directory: {}", dir.display());
-    }
-
-    // Discover specs one "unit" at a time, keyed by the spec name — a
-    // `0001-foo/` directory name or a flat `0001-foo.md` file stem. A flat file
-    // and a directory of the same name combine into a single unit (the document
-    // plus its assets). Keying by name (rather than by numeric id) is what lets
-    // two names that share a number both survive.
-    struct Unit {
-        file: Option<(PathBuf, DocFormat)>,
-        dir: Option<PathBuf>,
-    }
-    let mut units: HashMap<String, Unit> = HashMap::new();
-    let mut unit_order: Vec<String> = Vec::new();
-
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry
-            .file_name()
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("Invalid entry name under {}", dir.display()))?
-            .to_string();
-        if extract_spec_id(&name).is_none() {
-            continue;
-        }
-
-        if path.is_dir() {
-            let unit = units.entry(name.clone()).or_insert_with(|| {
-                unit_order.push(name.clone());
-                Unit {
-                    file: None,
-                    dir: None,
-                }
-            });
-            unit.dir = Some(path);
-            continue;
-        }
-
-        if path.is_file() {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-
-            let format = match ext.as_str() {
-                "md" | "markdown" => Some(DocFormat::Markdown),
-                "adoc" | "asciidoc" => Some(DocFormat::Asciidoc),
-                _ => None,
-            };
-
-            if let Some(format) = format {
-                let stem = path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or(&name)
-                    .to_string();
-                let unit = units.entry(stem.clone()).or_insert_with(|| {
-                    unit_order.push(stem.clone());
-                    Unit {
-                        file: None,
-                        dir: None,
-                    }
-                });
-                if unit.file.is_none() {
-                    unit.file = Some((path, format));
-                }
-            }
-        }
-    }
-
-    if units.is_empty() {
-        bail!(
-            "No spec documents found in {} (expected subdirectories like 0001-* or files like 0001-*.md)",
-            dir.display()
-        );
-    }
-
-    // Resolve each unit to its document, dropping numbered directories that
-    // hold only assets (no Markdown/AsciiDoc inside). Doing this before ids are
-    // assigned keeps an asset-only `1234-assets/` directory from either
-    // aborting the scan or colliding with the real `1234-*` spec.
-    struct ResolvedUnit {
-        key: String,
-        doc_path: PathBuf,
-        format: DocFormat,
-        static_root: PathBuf,
-    }
-    let mut resolved: Vec<ResolvedUnit> = Vec::new();
-    for unit_key in &unit_order {
-        let unit = &units[unit_key];
-        if let Some((path, format)) = &unit.file {
-            let static_root = unit
-                .dir
-                .clone()
-                .or_else(|| path.parent().map(|p| p.to_path_buf()))
-                .unwrap_or_else(|| dir.to_path_buf());
-            resolved.push(ResolvedUnit {
-                key: unit_key.clone(),
-                doc_path: path.clone(),
-                format: *format,
-                static_root,
-            });
-        } else if let Some(path) = &unit.dir {
-            // A directory with no document inside is assets, not a spec.
-            if let Ok((doc_path, format)) = find_doc_file(path) {
-                resolved.push(ResolvedUnit {
-                    key: unit_key.clone(),
-                    doc_path,
-                    format,
-                    static_root: path.clone(),
-                });
-            }
-        }
-    }
-
-    if resolved.is_empty() {
-        bail!(
-            "No spec documents found in {} (expected subdirectories like 0001-* or files like 0001-*.md)",
-            dir.display()
-        );
-    }
-
-    // Assign ids, disambiguating names that share a numeric prefix so none is
-    // silently dropped. This matches the package builder/reader exactly, so
-    // `list`/`build` and `push` agree on every id.
-    let resolved_keys: Vec<&str> = resolved.iter().map(|u| u.key.as_str()).collect();
-    let ids = dossiers::bundle::assign_spec_ids(resolved_keys.iter().copied());
-    report_id_collisions(&resolved_keys, &ids);
-
-    let mut specs = Vec::new();
-    let mut pending_specs: Vec<PendingSpec> = Vec::new();
-    let mut static_mounts = Vec::new();
-    let metadata_reader = MetadataReader::new(project_config.clone());
-    let git_repo = open_git_repository(dir);
-    let mut all_git_paths: HashSet<PathBuf> = HashSet::new();
-
-    for unit in &resolved {
-        let spec_id = ids
-            .get(&unit.key)
-            .cloned()
-            .unwrap_or_else(|| unit.key.clone());
-        if let Some(only) = only_ids {
-            if !only.contains(&spec_id) {
-                continue;
-            }
-        }
-        let dir_name = unit.key.clone();
-        let doc_path = unit.doc_path.clone();
-        let format = unit.format;
-        let static_root = unit.static_root.clone();
-        let source = fs::read_to_string(&doc_path)
-            .with_context(|| format!("Reading spec document at {}", doc_path.display()))?;
-
-        let display_name = display_name_from_dir(&dir_name);
-        let parsed_doc = metadata_reader.read(&source, format, &display_name);
-        let meta = parsed_doc.metadata;
-        let title = meta
-            .title
-            .clone()
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| display_name.clone());
-
-        let git_paths = git_repo.as_ref().map(|repo| {
-            collect_spec_git_paths(&spec_id, &doc_path, &static_root, &source, format)
-                .into_iter()
-                .filter_map(|path| {
-                    path.strip_prefix(repo.workdir())
-                        .map(|p| p.to_path_buf())
-                        .ok()
-                })
-                .collect::<Vec<_>>()
-        });
-
-        if let Some(paths) = git_paths.as_ref() {
-            all_git_paths.extend(paths.iter().cloned());
-        }
-
-        pending_specs.push(PendingSpec {
-            id: spec_id.clone(),
-            dir_name,
-            title,
-            status: meta.status,
-            authors: meta.authors,
-            raw_authors: meta.raw_authors,
-            links: meta.links,
-            extra: metadata_extra_to_json(&meta.extra),
-            body: parsed_doc.body,
-            format,
-            meta_created: meta.created.as_deref().and_then(parse_date),
-            meta_updated: meta.updated.as_deref().and_then(parse_date),
-            git_paths: git_paths.unwrap_or_default(),
-            doc_path: doc_path.clone(),
-        });
-
-        static_mounts.push((format!("/{}", spec_id), static_root));
-    }
-
-    let git_cache = if let Some(repo) = git_repo.as_ref() {
-        if all_git_paths.is_empty() {
-            None
-        } else {
-            let paths: Vec<PathBuf> = all_git_paths.iter().cloned().collect();
-            Some(match git_base {
-                Some(base) => GitTimestampCache::since(repo, base, &paths),
-                None => GitTimestampCache::from_paths(repo, &paths),
-            })
-        }
-    } else {
-        None
-    };
-
-    for pending in pending_specs {
-        let (git_addition, git_change) = git_cache
-            .as_ref()
-            .map(|cache| {
-                (
-                    cache.latest_addition(&pending.git_paths),
-                    cache.latest_change(&pending.git_paths),
-                )
-            })
-            .unwrap_or((None, None));
-
-        let (file_created, file_modified) = file_timestamps(&pending.doc_path);
-
-        let created = pending
-            .meta_created
-            .or(git_addition)
-            .or(file_created)
-            .or(file_modified);
-
-        let updated = pending
-            .meta_updated
-            .or(git_change)
-            .or(file_modified)
-            .or(created);
-
-        let updated_sort = updated
-            .or(created)
-            .unwrap_or_else(|| Utc::now().timestamp_millis());
-
-        let git_managed = git_repo.is_some() && (git_addition.is_some() || git_change.is_some());
-        let status = metadata_reader.resolve_status(pending.status.clone(), git_managed);
-
-        // Credit the spec: frontmatter authors override, else the git author of
-        // the commit that first added it. Resolve avatars locally (Gravatar /
-        // GitHub-noreply) for offline/static rendering; the push path upgrades
-        // them to linked GitHub accounts from `author_seeds`.
-        let git_author = git_cache
-            .as_ref()
-            .and_then(|cache| cache.addition_author(&pending.git_paths))
-            .cloned();
-        let author_seeds =
-            dossiers::authors::build_seeds(&pending.raw_authors, git_author.as_ref());
-        let authors_meta = dossiers::authors::resolve_authors(
-            &author_seeds,
-            &dossiers::authors::AuthorResolver::local(),
-        );
-        let authors: Vec<String> = if author_seeds.is_empty() {
-            pending.authors
-        } else {
-            author_seeds.iter().map(|seed| seed.name.clone()).collect()
-        };
-
-        specs.push(SpecDocument {
-            id: pending.id,
-            dir_name: pending.dir_name,
-            title: pending.title,
-            status,
-            created,
-            updated,
-            authors,
-            authors_meta,
-            author_seeds,
-            links: pending.links,
-            updated_sort,
-            extra: pending.extra,
-            source: pending.body,
-            format: pending.format,
-            listed: true,
-            revision_of: None,
-            pr_number: None,
-        });
-    }
-
-    Ok(LoadResult {
-        specs,
-        static_mounts,
-    })
-}
-
-fn collect_spec_git_paths(
-    spec_id: &str,
-    doc_path: &Path,
-    static_root: &Path,
-    source: &str,
-    format: DocFormat,
-) -> Vec<PathBuf> {
-    let doc = doc_path
-        .canonicalize()
-        .ok()
-        .unwrap_or_else(|| doc_path.to_path_buf());
-    let root = static_root
-        .canonicalize()
-        .ok()
-        .unwrap_or_else(|| static_root.to_path_buf());
-
-    let mut paths: HashSet<PathBuf> = HashSet::new();
-    paths.insert(doc);
-
-    if let Ok(rendered) = DocRenderer::new().render(source, format) {
-        for asset in collect_doc_assets(&rendered, Some(spec_id)) {
-            let asset_path = root.join(&asset);
-            let resolved = asset_path
-                .canonicalize()
-                .ok()
-                .unwrap_or_else(|| asset_path.to_path_buf());
-            if resolved.exists() {
-                paths.insert(resolved);
-            }
-        }
-    }
-
-    paths.into_iter().collect()
-}
-
 fn load_specs(input_path: &Path, project_config: &ProjectConfiguration) -> Result<LoadResult> {
     if input_path.is_dir() {
-        load_specs_from_directory(input_path, project_config, None, None)
+        let mut warnings = Vec::new();
+        let result = dossiers::specs::load_specs_from_directory(
+            input_path,
+            project_config,
+            None,
+            None,
+            &mut warnings,
+        );
+        print_warnings(warnings);
+        result
     } else {
         load_specs_from_json(input_path, project_config)
-    }
-}
-
-fn resolve_spec_input_path(input_path: &Path, project_config: &ProjectConfiguration) -> PathBuf {
-    if !input_path.is_dir() {
-        return input_path.to_path_buf();
-    }
-
-    let Some(subdir) = project_config.subdirectory.as_ref() else {
-        return input_path.to_path_buf();
-    };
-
-    let subdir_path = PathBuf::from(subdir);
-    let candidate = if subdir_path.is_absolute() {
-        subdir_path
-    } else {
-        input_path.join(subdir_path)
-    };
-
-    if candidate.exists() {
-        candidate
-    } else {
-        eprintln!(
-            "Warning: configured subdirectory '{}' not found under {}",
-            subdir,
-            input_path.display()
-        );
-        input_path.to_path_buf()
     }
 }
 
@@ -1302,17 +507,6 @@ fn spec_document_to_generated_spec(spec: SpecDocument) -> GeneratedSpec {
             DocFormat::Asciidoc => "asciidoc".to_string(),
         },
     }
-}
-
-#[derive(Debug, Error)]
-enum RenderError {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("Invalid UTF-8 from renderer: {0}")]
-    Utf8(#[from] std::string::FromUtf8Error),
-    #[allow(dead_code)]
-    #[error("Renderer failed: {0}")]
-    Renderer(String),
 }
 
 #[derive(ClapParser, Debug)]
@@ -2259,16 +1453,20 @@ fn try_delta_push(
             .filter(|n| !open_heads.contains_key(n))
             .copied()
             .collect();
+        let mut warnings = Vec::new();
         let changed = gather_pr_changes_for_package(
             project_root,
             project_config,
             &resolved_input,
             &server_pr_heads,
+            &GithubSource::Auto,
+            &mut warnings,
         )
         .unwrap_or_else(|err| {
-            eprintln!("Warning: failed to gather PR revisions: {err}");
+            warnings.push(format!("Warning: failed to gather PR revisions: {err}"));
             Vec::new()
         });
+        print_warnings(warnings);
         (changed, deleted)
     };
 
@@ -2284,21 +1482,26 @@ fn try_delta_push(
     // with the explicit deletes and PR changes recorded in the manifest.
     let mut mainline = full_mainline;
     mainline.specs.retain(|s| upsert_ids.contains(&s.id));
+    let mut warnings = Vec::new();
     let specs_index = build_spec_index(
         &resolved_input,
         project_config,
         &mainline,
         Some(&upsert_ids),
         Some(&base),
-    )?;
+        &GithubSource::Auto,
+        &mut warnings,
+    );
+    print_warnings(warnings);
+    let specs_index = specs_index?;
     let project_config_bytes =
         resolve_config_path(project_root, config_path).and_then(|p| fs::read(&p).ok());
 
     let package = dossiers::bundle::Package {
         manifest: dossiers::bundle::Manifest {
             package_version: dossiers::bundle::PACKAGE_VERSION,
-            commit: empty_to_none(resolved_commit),
-            branch: empty_to_none(resolved_branch),
+            commit: dossiers::package::empty_to_none(resolved_commit),
+            branch: dossiers::package::empty_to_none(resolved_branch),
             timestamp: Utc::now(),
             source: dossiers::bundle::SourceMode::Push,
             specs: specs_index,
@@ -2402,7 +1605,13 @@ fn run_push(
     full: bool,
 ) -> Result<()> {
     let project_root = project_root_from(config_path.as_deref(), &input_path);
-    let project_config = load_project_configuration(&project_root, config_path.as_deref());
+    let mut config_warnings = Vec::new();
+    let project_config = dossiers::specs::load_project_configuration(
+        &project_root,
+        config_path.as_deref(),
+        &mut config_warnings,
+    );
+    print_warnings(config_warnings.iter().cloned());
 
     let api_url_resolved = api_url
         .or_else(|| {
@@ -2491,11 +1700,11 @@ fn run_push(
     let (package, zip_bytes) = build_package(
         &input_path,
         &project_root,
-        &project_config,
         config_path.as_deref(),
         branch,
         commit,
         no_prs,
+        &config_warnings,
     )?;
 
     let total_assets: usize = package.mainline.specs.iter().map(|s| s.assets.len()).sum();
@@ -2740,16 +1949,15 @@ fn run_bundle(
     commit: Option<String>,
 ) -> Result<()> {
     let project_root = project_root_from(config_path.as_deref(), &input_path);
-    let project_config = load_project_configuration(&project_root, config_path.as_deref());
 
     let (package, zip_bytes) = build_package(
         &input_path,
         &project_root,
-        &project_config,
         config_path.as_deref(),
         branch,
         commit,
         false,
+        &[],
     )?;
 
     let total_assets: usize = package.mainline.specs.iter().map(|s| s.assets.len()).sum();
@@ -2767,72 +1975,38 @@ fn run_bundle(
     Ok(())
 }
 
+/// Package specs for `push` / `bundle` through [`dossiers::package`], printing
+/// the collected warnings (also when packaging fails, skipping any in
+/// `already_printed`), and return the package with its encoded zip.
 #[allow(clippy::too_many_arguments)]
 fn build_package(
     input_path: &Path,
     project_root: &Path,
-    project_config: &ProjectConfiguration,
     config_path: Option<&Path>,
     branch: Option<String>,
     commit: Option<String>,
     no_prs: bool,
+    already_printed: &[String],
 ) -> Result<(dossiers::bundle::Package, Vec<u8>)> {
-    // Discover the git repo from the spec directory, not `project_root`: with an
-    // explicit `-c config.toml` the project root is the config's parent, which
-    // can sit outside the repo (e.g. specs in `examples/react`, config in
-    // `examples/`). `Repository::discover` walks up, so the spec path finds the
-    // repo whether specs are at its root or in a subdirectory.
-    let resolved_input = resolve_spec_input_path(input_path, project_config);
-    let git_repo = open_git_repository(&resolved_input);
-    let resolved_branch = branch
-        .or_else(|| git_repo.as_ref().and_then(|r| r.current_branch()))
-        .unwrap_or_default();
-    let resolved_commit = commit
-        .or_else(|| git_repo.as_ref().and_then(|r| r.head_commit_sha()))
-        .unwrap_or_default();
-
-    let mainline = dossiers::bundle::Package::mainline_from_directory(&resolved_input)
-        .with_context(|| format!("scanning specs at {}", resolved_input.display()))?;
-    if mainline.specs.is_empty() {
-        bail!("no specifications found at {}", resolved_input.display());
-    }
-
-    let project_config_bytes =
-        resolve_config_path(project_root, config_path).and_then(|p| fs::read(&p).ok());
-
-    let specs_index = build_spec_index(&resolved_input, project_config, &mainline, None, None)?;
-
-    let pr_changes = if no_prs {
-        Vec::new()
-    } else {
-        gather_pr_changes_for_package(
-            project_root,
-            project_config,
-            &resolved_input,
-            &HashMap::new(),
-        )
-        .unwrap_or_else(|err| {
-            eprintln!("Warning: failed to gather PR revisions: {err}");
-            Vec::new()
-        })
+    let options = dossiers::package::BuildOptions {
+        project_root: absolute_path(project_root),
+        spec_path: Some(absolute_path(input_path)),
+        config_path: config_path.map(absolute_path),
+        branch,
+        commit,
+        source: dossiers::bundle::SourceMode::Push,
+        github: GithubSource::Auto,
+        include_prs: !no_prs,
+        confine_to_project_root: false,
     };
-
-    let package = dossiers::bundle::Package {
-        manifest: dossiers::bundle::Manifest {
-            package_version: dossiers::bundle::PACKAGE_VERSION,
-            commit: empty_to_none(resolved_commit),
-            branch: empty_to_none(resolved_branch),
-            timestamp: Utc::now(),
-            source: dossiers::bundle::SourceMode::Push,
-            specs: specs_index,
-            base_commit: None,
-            deleted_specs: Vec::new(),
-            deleted_prs: Vec::new(),
-        },
-        project_config: project_config_bytes,
-        mainline,
-        pr_changes,
-    };
+    let mut warnings = Vec::new();
+    let result = dossiers::package::build_package_with_warnings(&options, &mut warnings);
+    print_warnings(
+        warnings
+            .into_iter()
+            .filter(|warning| !already_printed.contains(warning)),
+    );
+    let package = result?;
 
     let mut buf = std::io::Cursor::new(Vec::new());
     package.write_zip(&mut buf).context("writing package zip")?;
@@ -2841,97 +2015,60 @@ fn build_package(
     Ok((package, zip_bytes))
 }
 
-fn build_spec_index(
-    specs_dir: &Path,
-    project_config: &ProjectConfiguration,
-    mainline: &dossiers::bundle::Mainline,
-    only_ids: Option<&HashSet<String>>,
-    git_base: Option<&str>,
-) -> Result<Vec<dossiers::bundle::SpecIndexEntry>> {
-    let load_result = load_specs_from_directory(specs_dir, project_config, only_ids, git_base)
-        .with_context(|| format!("loading spec metadata at {}", specs_dir.display()))?;
-
-    let mut by_id: HashMap<String, SpecDocument> = load_result
-        .specs
-        .into_iter()
-        .map(|s| (s.id.clone(), s))
-        .collect();
-
-    // Resolve author avatars. A GitHub token + repo upgrades avatars to the
-    // authors' linked GitHub accounts (one commits-API call per unique addition
-    // commit); without it, the local Gravatar / noreply avatars computed during
-    // load are kept.
-    let resolver = match github_client_for(specs_dir, project_config) {
-        Some(client) => dossiers::authors::AuthorResolver::from_github(
-            &client,
-            by_id.values().flat_map(|doc| doc.author_seeds.iter()),
-        ),
-        None => dossiers::authors::AuthorResolver::local(),
-    };
-
-    let mut entries = Vec::with_capacity(mainline.specs.len());
-    for spec in &mainline.specs {
-        let Some(doc) = by_id.remove(&spec.id) else {
-            continue;
-        };
-        let links = resolve_meta_links(&doc.links);
-        let fields = resolve_meta_fields(&doc.extra, &project_config.extra_metadata_fields);
-        let authors_meta = dossiers::authors::resolve_authors(&doc.author_seeds, &resolver);
-        // Keep `authors` (names) in lockstep with the rich list; fall back to
-        // the doc's own names only if there were no seeds at all.
-        let authors: Vec<String> = if authors_meta.is_empty() {
-            doc.authors
-        } else {
-            authors_meta.iter().map(|a| a.name.clone()).collect()
-        };
-        entries.push(dossiers::bundle::SpecIndexEntry {
-            id: spec.id.clone(),
-            dir_name: spec.dir_name.clone(),
-            source_path: spec.source_path.clone(),
-            format: spec.format,
-            title: doc.title,
-            status: doc.status,
-            created: doc.created.and_then(millis_to_utc),
-            updated: doc.updated.and_then(millis_to_utc),
-            authors,
-            authors_meta,
-            extra: doc.extra.into_iter().collect(),
-            links,
-            fields,
-        });
+/// `path` made absolute against the current directory (an empty path, e.g.
+/// the parent of a bare `dossiers.toml`, is the current directory itself).
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     }
-    Ok(entries)
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// A GitHub client for avatar resolution, from `GITHUB_TOKEN` plus the repo in
-/// the project config or the spec directory's git remote. `None` when the token
-/// or repo is missing — the caller then keeps the local Gravatar/noreply
-/// avatars rather than failing the push.
-fn github_client_for(
-    specs_dir: &Path,
-    project_config: &ProjectConfiguration,
-) -> Option<GithubClient> {
-    let token = match env::var("GITHUB_TOKEN") {
-        Ok(value) if !value.trim().is_empty() => value,
-        _ => return None,
-    };
-    let git_repo = open_git_repository(specs_dir);
-    let repo = project_config
-        .repository
-        .as_deref()
-        .and_then(parse_github_repo)
-        .or_else(|| {
-            git_repo
-                .as_ref()
-                .and_then(|r| r.remote_url())
-                .as_deref()
-                .and_then(parse_github_repo)
-        })?;
-    GithubClient::new(repo, &token).ok()
+/// Print warnings collected by library code to stderr, one per line.
+fn print_warnings(warnings: impl IntoIterator<Item = String>) {
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
 }
 
-fn millis_to_utc(ms: i64) -> Option<chrono::DateTime<Utc>> {
-    chrono::Utc.timestamp_millis_opt(ms).single()
+/// Load the project configuration, printing any warnings.
+fn load_project_configuration(
+    project_root: &Path,
+    override_path: Option<&Path>,
+) -> ProjectConfiguration {
+    let mut warnings = Vec::new();
+    let config =
+        dossiers::specs::load_project_configuration(project_root, override_path, &mut warnings);
+    print_warnings(warnings);
+    config
+}
+
+/// Resolve the configured `subdirectory` under `input_path`, printing any
+/// warnings.
+fn resolve_spec_input_path(input_path: &Path, project_config: &ProjectConfiguration) -> PathBuf {
+    let mut warnings = Vec::new();
+    let path = dossiers::specs::resolve_spec_input_path(input_path, project_config, &mut warnings);
+    print_warnings(warnings);
+    path
+}
+
+/// Map a PR's changed files to spec targets, printing any warnings.
+fn map_pull_to_specs(
+    files: &[GithubFile],
+    spec_root_relative: &Path,
+    pr_number: u64,
+    pr_number_as_spec_id: bool,
+) -> Option<Vec<SpecTarget>> {
+    let mut warnings = Vec::new();
+    let targets = dossiers::package::pulls::map_pull_to_specs(
+        files,
+        spec_root_relative,
+        pr_number,
+        pr_number_as_spec_id,
+        &mut warnings,
+    );
+    print_warnings(warnings);
+    targets
 }
 
 /// A `", N open PR(s)"` fragment for push/bundle output, or empty when none.
@@ -2944,14 +2081,6 @@ fn pr_summary(pr_changes: &[dossiers::bundle::PrChangeSet]) -> String {
             pr_changes.len(),
             if pr_changes.len() == 1 { "" } else { "s" }
         )
-    }
-}
-
-fn empty_to_none(s: String) -> Option<String> {
-    if s.trim().is_empty() {
-        None
-    } else {
-        Some(s)
     }
 }
 
@@ -3114,63 +2243,6 @@ fn augment_with_pull_requests(
     }
 
     Ok(())
-}
-
-struct SpecTarget {
-    spec_id: String,
-    spec_relative_dir: PathBuf,
-    primary_relative: PathBuf,
-    used_pr_id: bool,
-}
-
-fn map_pull_to_specs(
-    files: &[GithubFile],
-    spec_root_relative: &Path,
-    pr_number: u64,
-    pr_number_as_spec_id: bool,
-) -> Option<Vec<SpecTarget>> {
-    let mut ignored_non_spec = 0usize;
-    let pr_id = format!("{pr_number:04}");
-    let mut targets: Vec<SpecTarget> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-
-    for file in files {
-        let repo_path = Path::new(&file.filename);
-        let Some((current_id, relative_path)) =
-            spec_id_from_repo_path(repo_path, spec_root_relative)
-        else {
-            ignored_non_spec += 1;
-            continue;
-        };
-        let target_id = if pr_number_as_spec_id && (current_id == "0000" || current_id == pr_id) {
-            pr_id.clone()
-        } else {
-            current_id.clone()
-        };
-
-        let target_dir =
-            spec_dir_for_relative_path(&relative_path, &current_id).unwrap_or_default();
-
-        if seen_ids.insert(target_id.clone()) {
-            targets.push(SpecTarget {
-                spec_id: target_id,
-                spec_relative_dir: target_dir.clone(),
-                primary_relative: target_dir,
-                used_pr_id: pr_number_as_spec_id && (current_id == "0000" || current_id == pr_id),
-            });
-        }
-    }
-
-    if targets.is_empty() {
-        eprintln!(
-            "Skipping PR mapping: no spec files under {} were touched (ignored {} non-spec file(s)).",
-            spec_root_relative.display(),
-            ignored_non_spec
-        );
-        return None;
-    }
-
-    Some(targets)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3407,560 +2479,6 @@ fn build_pr_spec_version(
     Ok(())
 }
 
-/// Result of turning one PR target spec into wire-format changes.
-struct BuiltPrTarget {
-    spec_changes: Vec<dossiers::bundle::SpecChange>,
-    asset_changes: Vec<dossiers::bundle::AssetChange>,
-    meta: Option<dossiers::bundle::PrSpecMeta>,
-}
-
-/// Assemble sparse PR change-sets for a package. Discovers open PRs, maps their
-/// changed files to specs, and downloads the PR's version of each changed file
-/// so the server can render a preview. Mirrors the discovery in
-/// [`augment_with_pull_requests`] but emits wire-format change-sets instead of
-/// in-memory preview specs. Requires `GITHUB_TOKEN`; returns an empty vec (with
-/// a note on stderr) when PRs can't be fetched.
-fn gather_pr_changes_for_package(
-    project_root: &Path,
-    project_config: &ProjectConfiguration,
-    spec_root: &Path,
-    // PRs whose head matches `skip_unchanged[number]` are not re-fetched (an
-    // incremental sync passes the server's known heads here). Empty = fetch all.
-    skip_unchanged: &HashMap<u64, String>,
-) -> Result<Vec<dossiers::bundle::PrChangeSet>> {
-    let token = match env::var("GITHUB_TOKEN") {
-        Ok(value) if !value.trim().is_empty() => value,
-        _ => {
-            eprintln!("Skipping PR revisions: GITHUB_TOKEN not set.");
-            return Ok(Vec::new());
-        }
-    };
-
-    // Discover from the spec directory (inside the repo), not `project_root`,
-    // which can be the `-c` config's parent and sit outside the repo.
-    let git_repo = open_git_repository(spec_root);
-    let repo_root = git_repo
-        .as_ref()
-        .map(|repo| repo.workdir().to_path_buf())
-        .unwrap_or_else(|| project_root.to_path_buf());
-
-    let repo_from_config = project_config
-        .repository
-        .as_deref()
-        .and_then(parse_github_repo);
-    let repo_from_git = git_repo
-        .as_ref()
-        .and_then(|repo| repo.remote_url())
-        .as_deref()
-        .and_then(parse_github_repo);
-    let Some(github_repo) = repo_from_config.or(repo_from_git) else {
-        eprintln!("Skipping PR revisions: no GitHub repository found in config or git remotes.");
-        return Ok(Vec::new());
-    };
-    let repo_slug = format!("{}/{}", github_repo.owner, github_repo.name);
-
-    let Some(spec_root_relative) = relative_to(spec_root, &repo_root) else {
-        eprintln!(
-            "Skipping PR revisions: unable to relate spec root {} to repository root {}.",
-            spec_root.display(),
-            repo_root.display()
-        );
-        return Ok(Vec::new());
-    };
-
-    eprintln!("Using GitHub repository {repo_slug} for PR revisions.");
-    let client = GithubClient::new(github_repo, &token)
-        .context("creating GitHub client for pull request change-sets")?;
-    let metadata_reader = MetadataReader::new(project_config.clone());
-
-    gather_pr_changes(
-        &client,
-        &metadata_reader,
-        spec_root,
-        &spec_root_relative,
-        project_config.pr_number_as_spec_id,
-        &repo_slug,
-        skip_unchanged,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn gather_pr_changes(
-    client: &GithubClient,
-    metadata_reader: &MetadataReader,
-    spec_root: &Path,
-    spec_root_relative: &Path,
-    pr_number_as_spec_id: bool,
-    repo_slug: &str,
-    skip_unchanged: &HashMap<u64, String>,
-) -> Result<Vec<dossiers::bundle::PrChangeSet>> {
-    let pulls = client
-        .list_open_pulls()
-        .context("listing open GitHub pull requests")?;
-    if pulls.is_empty() {
-        eprintln!("No open pull requests found.");
-        return Ok(Vec::new());
-    }
-    eprintln!("Found {} open pull request(s).", pulls.len());
-
-    let mut change_sets = Vec::new();
-    for pull in pulls {
-        // Incremental sync: a PR whose head is unchanged since the last sync is
-        // already on the server; don't re-fetch its files.
-        if skip_unchanged
-            .get(&pull.number)
-            .is_some_and(|sha| sha == &pull.head_sha)
-        {
-            continue;
-        }
-        let files = match client.list_pull_files(pull.number) {
-            Ok(files) => files,
-            Err(err) => {
-                eprintln!("Warning: skipping PR #{}: {err}", pull.number);
-                continue;
-            }
-        };
-
-        let Some(targets) = map_pull_to_specs(
-            &files,
-            spec_root_relative,
-            pull.number,
-            pr_number_as_spec_id,
-        ) else {
-            continue;
-        };
-
-        let mut spec_changes: Vec<dossiers::bundle::SpecChange> = Vec::new();
-        let mut asset_changes: Vec<dossiers::bundle::AssetChange> = Vec::new();
-        let mut spec_meta: Vec<dossiers::bundle::PrSpecMeta> = Vec::new();
-
-        for target in &targets {
-            match build_pr_change_target(
-                client,
-                metadata_reader,
-                spec_root,
-                spec_root_relative,
-                &pull,
-                &files,
-                target,
-            ) {
-                Ok(Some(built)) => {
-                    spec_changes.extend(built.spec_changes);
-                    asset_changes.extend(built.asset_changes);
-                    if let Some(meta) = built.meta {
-                        spec_meta.push(meta);
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => eprintln!(
-                    "Warning: failed to build PR #{} change for spec {}: {err}",
-                    pull.number, target.spec_id
-                ),
-            }
-        }
-
-        if spec_changes.is_empty() && asset_changes.is_empty() {
-            continue;
-        }
-
-        let state = if pull.draft { "DRAFT" } else { "REVIEW" };
-        let url = if pull.html_url.is_empty() {
-            format!("https://github.com/{repo_slug}/pull/{}", pull.number)
-        } else {
-            pull.html_url.clone()
-        };
-        let branch = if pull.head_ref.is_empty() {
-            format!("pull/{}", pull.number)
-        } else {
-            pull.head_ref.clone()
-        };
-
-        eprintln!(
-            "PR #{}: {} spec change(s), {} asset change(s).",
-            pull.number,
-            spec_changes.len(),
-            asset_changes.len()
-        );
-
-        change_sets.push(dossiers::bundle::PrChangeSet {
-            pr_number: pull.number,
-            branch,
-            head_sha: pull.head_sha.clone(),
-            title: pull.title.clone(),
-            author: pull.author.clone(),
-            state: state.to_string(),
-            url,
-            created_at: millis_to_utc(pull.created_at),
-            updated_at: millis_to_utc(pull.updated_at),
-            spec_changes,
-            asset_changes,
-            spec_meta,
-        });
-    }
-
-    Ok(change_sets)
-}
-
-/// Build the change(s) for a single PR target: the PR's version of the source
-/// document (or the local baseline if the PR didn't touch it) plus any changed
-/// or removed assets, along with resolved display metadata.
-fn build_pr_change_target(
-    client: &GithubClient,
-    metadata_reader: &MetadataReader,
-    spec_root: &Path,
-    spec_root_relative: &Path,
-    pull: &GithubPull,
-    files: &[GithubFile],
-    target: &SpecTarget,
-) -> Result<Option<BuiltPrTarget>> {
-    let spec_dir_rel = target.spec_relative_dir.as_path();
-
-    // Partition this target's touched files into upserts and removals, keyed by
-    // their path within the spec directory.
-    let mut upserts: Vec<(String, &GithubFile)> = Vec::new();
-    let mut removals: Vec<String> = Vec::new();
-    for file in files {
-        let repo_path = Path::new(&file.filename);
-        let Some((_current_id, relative_path)) =
-            spec_id_from_repo_path(repo_path, spec_root_relative)
-        else {
-            continue;
-        };
-        let Some(within) = within_spec_dir(&relative_path, spec_dir_rel) else {
-            continue;
-        };
-        if file.status == "removed" {
-            removals.push(within);
-        } else {
-            upserts.push((within, file));
-        }
-    }
-    if upserts.is_empty() && removals.is_empty() {
-        return Ok(None);
-    }
-
-    // Pick the source doc: prefer Markdown, then AsciiDoc, alphabetical within.
-    let mut docs: Vec<&(String, &GithubFile)> = upserts
-        .iter()
-        .filter(|(within, _)| bundle_format_from_path(within).is_some())
-        .collect();
-    docs.sort_by(|a, b| {
-        doc_rank(&a.0)
-            .cmp(&doc_rank(&b.0))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    let mut spec_changes: Vec<dossiers::bundle::SpecChange> = Vec::new();
-    let mut asset_changes: Vec<dossiers::bundle::AssetChange> = Vec::new();
-
-    let dir_name = pr_spec_dir_name(&target.spec_id, spec_dir_rel);
-
-    // Source document: the PR's version if it changed one, else the local
-    // baseline so the revision still renders.
-    let source_within = docs.first().map(|d| d.0.clone());
-    let (source_path, format, source_bytes) = if let Some((within, file)) =
-        docs.first().map(|d| (d.0.clone(), d.1))
-    {
-        let bytes = download_pr_file(client, file, &pull.head_sha)?;
-        let format = bundle_format_from_path(&within).expect("candidate doc has a doc extension");
-        (within, format, bytes)
-    } else if let Some((within, format, bytes)) = load_baseline_source(spec_root, spec_dir_rel) {
-        (within, format, bytes)
-    } else if !removals.is_empty() {
-        // Nothing to render and the source is gone — record a spec removal.
-        spec_changes.push(dossiers::bundle::SpecChange::Remove {
-            id: target.spec_id.clone(),
-        });
-        return Ok(Some(BuiltPrTarget {
-            spec_changes,
-            asset_changes,
-            meta: None,
-        }));
-    } else {
-        return Ok(None);
-    };
-
-    // Remaining changed files (not the source doc) travel as bundled assets.
-    let mut assets: Vec<dossiers::bundle::Asset> = Vec::new();
-    for (within, file) in &upserts {
-        if source_within.as_ref() == Some(within) {
-            continue;
-        }
-        let bytes = download_pr_file(client, file, &pull.head_sha)?;
-        assets.push(dossiers::bundle::Asset {
-            path: within.clone(),
-            content_type: None,
-            bytes,
-        });
-    }
-
-    // Removed non-source files become asset removals.
-    for within in &removals {
-        if source_within.as_ref() == Some(within) {
-            continue;
-        }
-        asset_changes.push(dossiers::bundle::AssetChange::Remove {
-            spec_id: target.spec_id.clone(),
-            path: within.clone(),
-        });
-    }
-
-    // Resolve display metadata from the source, falling back to PR fields.
-    let source_str = String::from_utf8_lossy(&source_bytes).to_string();
-    let local_format = match format {
-        dossiers::bundle::DocFormat::Markdown => DocFormat::Markdown,
-        dossiers::bundle::DocFormat::Asciidoc => DocFormat::Asciidoc,
-    };
-    let display_name = display_name_from_dir(&dir_name);
-    let meta = metadata_reader
-        .read(&source_str, local_format, &display_name)
-        .metadata;
-    let title = meta
-        .title
-        .clone()
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| display_name.clone());
-    let status = meta
-        .status
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if pull.draft {
-                "DRAFT".to_string()
-            } else {
-                "REVIEW".to_string()
-            }
-        });
-    // Credit the PR: declared frontmatter authors override; otherwise the PR
-    // author, whose avatar GitHub already gave us on the pulls listing.
-    let authors_meta: Vec<dossiers::bundle::Author> = if meta.raw_authors.is_empty() {
-        match &pull.author {
-            Some(login) => vec![dossiers::bundle::Author {
-                name: login.clone(),
-                avatar_url: pull.avatar_url.clone(),
-                url: Some(format!("https://github.com/{login}")),
-            }],
-            None => Vec::new(),
-        }
-    } else {
-        let seeds = dossiers::authors::seeds_from_names(&meta.raw_authors);
-        dossiers::authors::resolve_authors(&seeds, &dossiers::authors::AuthorResolver::local())
-    };
-    let authors: Vec<String> = if authors_meta.is_empty() {
-        pull.author.clone().map(|a| vec![a]).unwrap_or_default()
-    } else {
-        authors_meta.iter().map(|a| a.name.clone()).collect()
-    };
-    let created = meta
-        .created
-        .as_deref()
-        .and_then(parse_date)
-        .and_then(millis_to_utc)
-        .or_else(|| millis_to_utc(pull.created_at));
-    let updated = meta
-        .updated
-        .as_deref()
-        .and_then(parse_date)
-        .and_then(millis_to_utc)
-        .or_else(|| millis_to_utc(pull.updated_at));
-
-    spec_changes.push(dossiers::bundle::SpecChange::Upsert(
-        dossiers::bundle::Spec {
-            id: target.spec_id.clone(),
-            dir_name,
-            format,
-            source_path,
-            source: source_bytes,
-            assets,
-        },
-    ));
-
-    let links = resolve_meta_links(&meta.links);
-    let extra_json = metadata_extra_to_json(&meta.extra);
-    let fields = resolve_meta_fields(&extra_json, metadata_reader.extra_fields());
-
-    Ok(Some(BuiltPrTarget {
-        spec_changes,
-        asset_changes,
-        meta: Some(dossiers::bundle::PrSpecMeta {
-            spec_id: target.spec_id.clone(),
-            title,
-            status,
-            authors,
-            authors_meta,
-            created,
-            updated,
-            links,
-            fields,
-        }),
-    }))
-}
-
-/// Path of `relative_path` within a spec directory `spec_dir_rel`, both taken
-/// relative to the spec root. A flat single-file spec (`0001-name.md`) yields
-/// its own file name; a directory spec yields the path beneath the directory.
-fn within_spec_dir(relative_path: &Path, spec_dir_rel: &Path) -> Option<String> {
-    if relative_path == spec_dir_rel {
-        return relative_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|s| s.to_string());
-    }
-    relative_path
-        .strip_prefix(spec_dir_rel)
-        .ok()
-        .map(|rest| rest.to_string_lossy().replace('\\', "/"))
-        .filter(|s| !s.is_empty())
-}
-
-fn bundle_format_from_path(path: &str) -> Option<dossiers::bundle::DocFormat> {
-    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "md" | "markdown" => Some(dossiers::bundle::DocFormat::Markdown),
-        "adoc" | "asciidoc" => Some(dossiers::bundle::DocFormat::Asciidoc),
-        _ => None,
-    }
-}
-
-fn doc_rank(path: &str) -> u8 {
-    match bundle_format_from_path(path) {
-        Some(dossiers::bundle::DocFormat::Markdown) => 0,
-        Some(dossiers::bundle::DocFormat::Asciidoc) => 1,
-        None => 2,
-    }
-}
-
-/// Directory name for a PR spec in the package, guaranteed to start with the
-/// target spec id so the consumer's `extract_spec_id` recovers the right id
-/// (the source file may keep a placeholder id like `0000-` from the PR).
-fn pr_spec_dir_name(spec_id: &str, spec_dir_rel: &Path) -> String {
-    let last = spec_dir_rel
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    let stem = last
-        .strip_suffix(".markdown")
-        .or_else(|| last.strip_suffix(".md"))
-        .or_else(|| last.strip_suffix(".asciidoc"))
-        .or_else(|| last.strip_suffix(".adoc"))
-        .unwrap_or(last);
-    if extract_spec_id(stem).as_deref() == Some(spec_id) {
-        return stem.to_string();
-    }
-    let suffix = stem
-        .trim_start_matches(|c: char| c.is_ascii_digit())
-        .trim_start_matches('-');
-    if suffix.is_empty() {
-        format!("{spec_id}-pr")
-    } else {
-        format!("{spec_id}-{suffix}")
-    }
-}
-
-fn download_pr_file(client: &GithubClient, file: &GithubFile, head_sha: &str) -> Result<Vec<u8>> {
-    if let Some(raw_url) = file.raw_url.as_deref() {
-        match client.download_bytes(raw_url) {
-            Ok(bytes) => return Ok(bytes),
-            Err(err) => eprintln!(
-                "Warning: raw download failed for {} ({err}); falling back to contents API.",
-                file.filename
-            ),
-        }
-    }
-    client.download_file_at_ref(&file.filename, head_sha)
-}
-
-/// Read the local baseline source document for a spec directory, used when a PR
-/// changes only assets. Returns the source's within-directory path, format, and
-/// bytes.
-fn load_baseline_source(
-    spec_root: &Path,
-    spec_dir_rel: &Path,
-) -> Option<(String, dossiers::bundle::DocFormat, Vec<u8>)> {
-    let local = spec_root.join(spec_dir_rel);
-    if local.is_file() {
-        let name = local.file_name().and_then(|n| n.to_str())?.to_string();
-        let format = bundle_format_from_path(&name)?;
-        let bytes = fs::read(&local).ok()?;
-        return Some((name, format, bytes));
-    }
-    if local.is_dir() {
-        let (doc_path, local_format) = find_doc_file(&local).ok()?;
-        let within = doc_path
-            .strip_prefix(&local)
-            .ok()?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let format = match local_format {
-            DocFormat::Markdown => dossiers::bundle::DocFormat::Markdown,
-            DocFormat::Asciidoc => dossiers::bundle::DocFormat::Asciidoc,
-        };
-        let bytes = fs::read(&doc_path).ok()?;
-        return Some((within, format, bytes));
-    }
-    None
-}
-
-fn spec_id_from_repo_path(path: &Path, spec_root_relative: &Path) -> Option<(String, PathBuf)> {
-    let stripped = relative_to_spec_root(path, spec_root_relative)?;
-    for component in stripped.components() {
-        if let Component::Normal(os) = component {
-            let Some(name) = os.to_str() else { continue };
-            if let Some(id) = extract_spec_id(name) {
-                return Some((id, stripped));
-            }
-        }
-    }
-
-    None
-}
-
-fn spec_dir_for_relative_path(path: &Path, spec_id: &str) -> Option<PathBuf> {
-    let mut accum = PathBuf::new();
-    let components = path.components().peekable();
-
-    for component in components {
-        let Component::Normal(os) = component else {
-            continue;
-        };
-        let name = os.to_str()?;
-        if let Some(id) = extract_spec_id(name) {
-            if id == spec_id {
-                accum.push(name);
-                return Some(accum);
-            }
-        }
-        accum.push(name);
-    }
-
-    None
-}
-
-fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
-    let path = path.canonicalize().ok()?;
-    let base = base.canonicalize().ok()?;
-    path.strip_prefix(base).map(|p| p.to_path_buf()).ok()
-}
-
-fn relative_to_spec_root(path: &Path, spec_root_relative: &Path) -> Option<PathBuf> {
-    if path.starts_with(spec_root_relative) {
-        if let Ok(stripped) = path.strip_prefix(spec_root_relative) {
-            return Some(stripped.to_path_buf());
-        }
-    }
-
-    if let Some(last) = spec_root_relative.components().next_back() {
-        let tail = PathBuf::from(last.as_os_str());
-        if path.starts_with(&tail) {
-            if let Ok(stripped) = path.strip_prefix(&tail) {
-                return Some(stripped.to_path_buf());
-            }
-        }
-    }
-
-    None
-}
-
 fn build_app_state(
     input_path: &Path,
     project_root: &Path,
@@ -4116,75 +2634,6 @@ fn write_mermaid_script(output_root: &Path, mermaid_js: &str) -> Result<()> {
     }
     fs::write(&target, mermaid_js)
         .with_context(|| format!("Writing mermaid script to {}", target.display()))
-}
-
-fn collect_doc_assets(html: &str, spec_id: Option<&str>) -> Vec<String> {
-    lazy_static! {
-        static ref ASSET_RE: Regex = Regex::new(r#"(?i)\b(?:src|href)=['"]([^'">]+)['"]"#).unwrap();
-    }
-
-    ASSET_RE
-        .captures_iter(html)
-        .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_string()))
-        .map(|raw| normalize_asset_path(&raw, spec_id))
-        .filter(|path| !path.is_empty())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect()
-}
-
-fn normalize_asset_path(raw: &str, spec_id: Option<&str>) -> String {
-    if raw.is_empty() || raw.starts_with('#') || raw.starts_with('/') || raw.starts_with("//") {
-        return String::new();
-    }
-
-    lazy_static! {
-        static ref SCHEME_RE: Regex = Regex::new(r"(?i)^[a-z][a-z0-9+.\-]*:").unwrap();
-    }
-
-    if SCHEME_RE.is_match(raw) {
-        return String::new();
-    }
-
-    let without_query = raw
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(raw)
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .to_string();
-
-    let mut path = without_query
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string();
-    while path.starts_with("../") {
-        path = path.trim_start_matches("../").to_string();
-    }
-    if let Some(spec_id) = spec_id {
-        if let Some(stripped) = path.strip_prefix(spec_id) {
-            path = stripped.trim_start_matches('/').to_string();
-        }
-    }
-
-    path
-}
-
-fn file_timestamps(path: &Path) -> (Option<i64>, Option<i64>) {
-    let Ok(metadata) = fs::metadata(path) else {
-        return (None, None);
-    };
-
-    let created = metadata.created().ok().and_then(system_time_to_millis);
-    let modified = metadata.modified().ok().and_then(system_time_to_millis);
-
-    (created.or(modified), modified)
-}
-
-fn system_time_to_millis(time: SystemTime) -> Option<i64> {
-    let duration = time.duration_since(UNIX_EPOCH).ok()?;
-    Some(duration.as_millis().try_into().unwrap_or(i64::MAX))
 }
 
 fn copy_doc_assets(
@@ -5203,35 +3652,6 @@ fn spec_from_generated(spec: GeneratedSpec) -> Result<SpecDocument> {
     })
 }
 
-#[derive(Clone, Copy)]
-struct DocRenderer;
-
-impl DocRenderer {
-    fn new() -> Self {
-        Self
-    }
-
-    fn render(&self, source: &str, format: DocFormat) -> Result<String, RenderError> {
-        match format {
-            DocFormat::Markdown => Ok(render_markdown(source)),
-            DocFormat::Asciidoc => self.render_asciidoc(source),
-        }
-    }
-
-    fn render_asciidoc(&self, source: &str) -> Result<String, RenderError> {
-        let rendered = std::panic::catch_unwind(|| {
-            let mut parser = AsciidocParser::default();
-            let document = parser.parse(source);
-            render_asciidoc_document(&document)
-        })
-        .map_err(|panic| {
-            RenderError::Renderer(format!("asciidoc panic: {}", describe_panic(panic)))
-        })?;
-
-        Ok(rendered)
-    }
-}
-
 fn render_spec_body(
     state: &AppState,
     spec: &SpecDocument,
@@ -5272,507 +3692,6 @@ fn has_mermaid_markup(html: &str) -> bool {
 /// marker class is emitted by `render_markdown` when a block is highlighted.
 fn has_highlight_markup(html: &str) -> bool {
     html.contains("<pre class=\"hl\">")
-}
-
-fn render_asciidoc_document(doc: &AsciidocDocument<'_>) -> String {
-    let mut html = String::new();
-
-    if let Some(title) = doc.header().title() {
-        let attrs = build_attrs(None, &["adoc-doc-title"], &[]);
-        let _ = write!(html, "<h1{attrs}>{title}</h1>");
-    }
-
-    render_asciidoc_blocks(doc.nested_blocks(), &mut html);
-    html
-}
-
-fn render_asciidoc_blocks<'a>(
-    blocks: impl IntoIterator<Item = &'a AsciidocBlock<'a>>,
-    buf: &mut String,
-) {
-    for block in blocks {
-        render_asciidoc_block(block, buf);
-    }
-}
-
-fn render_asciidoc_block(block: &AsciidocBlock<'_>, buf: &mut String) {
-    match block {
-        AsciidocBlock::Simple(b) => render_simple_block(b, buf),
-        AsciidocBlock::Media(b) => render_media_block(b, buf),
-        AsciidocBlock::Section(b) => render_section_block(b, buf),
-        AsciidocBlock::RawDelimited(b) => render_raw_block(b, buf),
-        AsciidocBlock::CompoundDelimited(b) => render_compound_block(b, buf),
-        AsciidocBlock::Preamble(b) => render_container(
-            b.id(),
-            &b.roles(),
-            &["adoc-block", "preamble"],
-            None,
-            b.nested_blocks(),
-            buf,
-        ),
-        AsciidocBlock::Break(b) => render_break_block(b, buf),
-        AsciidocBlock::DocumentAttribute(_) => {}
-        _ => {}
-    }
-}
-
-fn render_simple_block(block: &SimpleBlock<'_>, buf: &mut String) {
-    let roles = block.roles();
-    let context = block.resolved_context();
-    let classes = ["adoc-block", context.as_ref()];
-    let attrs = build_attrs(block.id(), &classes, &roles);
-    buf.push_str("<div");
-    buf.push_str(&attrs);
-    buf.push('>');
-    render_block_title(block.title(), buf);
-
-    match block.style() {
-        SimpleBlockStyle::Paragraph => {
-            let _ = write!(buf, "<p>{}</p>", block.content().rendered());
-        }
-        SimpleBlockStyle::Literal => {
-            let _ = write!(
-                buf,
-                "<pre><code>{}</code></pre>",
-                block.content().rendered()
-            );
-        }
-        SimpleBlockStyle::Listing | SimpleBlockStyle::Source => {
-            if is_mermaid_attrlist(block.attrlist()) {
-                let _ = write!(
-                    buf,
-                    "<pre class=\"mermaid\">{}</pre>",
-                    block.content().rendered()
-                );
-            } else if is_svgbob_attrlist(block.attrlist()) {
-                let svg = render_svgbob_svg(block.content().rendered());
-                let _ = write!(buf, "<div class=\"svgbob\">{svg}</div>");
-            } else {
-                let _ = write!(
-                    buf,
-                    "<pre><code>{}</code></pre>",
-                    block.content().rendered()
-                );
-            }
-        }
-    }
-
-    buf.push_str("</div>");
-}
-
-fn render_media_block(block: &MediaBlock<'_>, buf: &mut String) {
-    let roles = block.roles();
-    let context = block.resolved_context();
-    let classes = ["adoc-block", context.as_ref()];
-    let attrs = build_attrs(block.id(), &classes, &roles);
-    buf.push_str("<figure");
-    buf.push_str(&attrs);
-    buf.push('>');
-    render_block_title(block.title(), buf);
-
-    let target = block.target().map(|t| t.data()).unwrap_or_default();
-    let alt = block
-        .macro_attrlist()
-        .named_or_positional_attribute("alt", 1)
-        .map(|attr| attr.value())
-        .unwrap_or("");
-
-    match block.type_() {
-        MediaType::Image => {
-            let _ = write!(
-                buf,
-                "<img src=\"{}\" alt=\"{}\" />",
-                escape_attr(target),
-                escape_attr(alt)
-            );
-        }
-        MediaType::Video => {
-            let _ = write!(
-                buf,
-                "<video controls src=\"{}\"></video>",
-                escape_attr(target)
-            );
-        }
-        MediaType::Audio => {
-            let _ = write!(
-                buf,
-                "<audio controls src=\"{}\"></audio>",
-                escape_attr(target)
-            );
-        }
-    }
-
-    buf.push_str("</figure>");
-}
-
-fn render_section_block(block: &SectionBlock<'_>, buf: &mut String) {
-    let roles = block.roles();
-    let attrs = build_attrs(block.id(), &["adoc-section"], &roles);
-    buf.push_str("<section");
-    buf.push_str(&attrs);
-    buf.push('>');
-
-    let heading_level = (block.level().saturating_add(1)).min(6);
-    let mut heading_text = String::new();
-    if let Some(number) = block.section_number() {
-        let _ = write!(heading_text, "{number} ");
-    }
-    heading_text.push_str(block.section_title());
-
-    let _ = write!(
-        buf,
-        "<h{level}>{text}</h{level}>",
-        level = heading_level,
-        text = heading_text
-    );
-
-    render_asciidoc_blocks(block.nested_blocks(), buf);
-
-    buf.push_str("</section>");
-}
-
-fn render_raw_block(block: &RawDelimitedBlock<'_>, buf: &mut String) {
-    let context = block.resolved_context();
-    if context.as_ref() == "comment" {
-        return;
-    }
-
-    let roles = block.roles();
-    let classes = ["adoc-block", context.as_ref()];
-    let attrs = build_attrs(block.id(), &classes, &roles);
-    buf.push_str("<div");
-    buf.push_str(&attrs);
-    buf.push('>');
-    render_block_title(block.title(), buf);
-
-    match context.as_ref() {
-        "pass" => buf.push_str(block.content().rendered()),
-        "literal" => {
-            if is_mermaid_attrlist(block.attrlist()) {
-                let _ = write!(
-                    buf,
-                    "<pre class=\"mermaid\">{}</pre>",
-                    block.content().rendered()
-                );
-            } else if is_svgbob_attrlist(block.attrlist()) {
-                let svg = render_svgbob_svg(block.content().rendered());
-                let _ = write!(buf, "<div class=\"svgbob\">{svg}</div>");
-            } else {
-                let _ = write!(
-                    buf,
-                    "<pre><code>{}</code></pre>",
-                    block.content().rendered()
-                );
-            }
-        }
-        "listing" => {
-            if is_mermaid_attrlist(block.attrlist()) {
-                let _ = write!(
-                    buf,
-                    "<pre class=\"mermaid\">{}</pre>",
-                    block.content().rendered()
-                );
-            } else if is_svgbob_attrlist(block.attrlist()) {
-                let svg = render_svgbob_svg(block.content().rendered());
-                let _ = write!(buf, "<div class=\"svgbob\">{svg}</div>");
-            } else {
-                let _ = write!(
-                    buf,
-                    "<pre><code>{}</code></pre>",
-                    block.content().rendered()
-                );
-            }
-        }
-        _ => buf.push_str(block.content().rendered()),
-    }
-
-    buf.push_str("</div>");
-}
-
-fn render_compound_block(block: &CompoundDelimitedBlock<'_>, buf: &mut String) {
-    let roles = block.roles();
-    let context = block.resolved_context();
-    let classes = ["adoc-block", context.as_ref()];
-    let attrs = build_attrs(block.id(), &classes, &roles);
-
-    buf.push_str("<div");
-    buf.push_str(&attrs);
-    buf.push('>');
-    render_block_title(block.title(), buf);
-    render_asciidoc_blocks(block.nested_blocks(), buf);
-    buf.push_str("</div>");
-}
-
-fn render_break_block(block: &AsciidocBreak<'_>, buf: &mut String) {
-    let roles = block.roles();
-    let context = block.resolved_context();
-    let classes = ["adoc-block", context.as_ref()];
-    let attrs = build_attrs(block.id(), &classes, &roles);
-
-    match block.type_() {
-        BreakType::Thematic => {
-            let _ = write!(buf, "<hr{attrs} />");
-        }
-        BreakType::Page => {
-            buf.push_str("<div");
-            buf.push_str(&attrs);
-            buf.push_str("></div>");
-        }
-    }
-}
-
-fn render_container<'a>(
-    id: Option<&'a str>,
-    roles: &[&'a str],
-    classes: &[&'a str],
-    title: Option<&str>,
-    blocks: impl IntoIterator<Item = &'a AsciidocBlock<'a>>,
-    buf: &mut String,
-) {
-    let attrs = build_attrs(id, classes, roles);
-    buf.push_str("<div");
-    buf.push_str(&attrs);
-    buf.push('>');
-    render_block_title(title, buf);
-    render_asciidoc_blocks(blocks, buf);
-    buf.push_str("</div>");
-}
-
-fn render_block_title(title: Option<&str>, buf: &mut String) {
-    if let Some(title) = title {
-        let _ = write!(buf, "<div class=\"adoc-title\">{title}</div>");
-    }
-}
-
-fn build_attrs(id: Option<&str>, classes: &[&str], roles: &[&str]) -> String {
-    let mut all_classes = Vec::new();
-    all_classes.extend(classes.iter().copied().filter(|c| !c.is_empty()));
-    all_classes.extend(roles.iter().copied().filter(|r| !r.is_empty()));
-
-    let mut attrs = String::new();
-    if let Some(id) = id {
-        attrs.push_str(" id=\"");
-        attrs.push_str(&escape_attr(id));
-        attrs.push('"');
-    }
-
-    if !all_classes.is_empty() {
-        let value = all_classes.join(" ");
-        if !value.is_empty() {
-            attrs.push_str(" class=\"");
-            attrs.push_str(&escape_attr(&value));
-            attrs.push('"');
-        }
-    }
-
-    attrs
-}
-
-fn escape_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// The leading language token of a fenced code block's info string, e.g.
-/// `rust` from ```` ```rust,ignore ````. Empty when there is no info string.
-fn fence_token(info: &str) -> &str {
-    info.trim()
-        .split(|ch: char| ch.is_whitespace() || ch == ',' || ch == '{')
-        .next()
-        .unwrap_or("")
-}
-
-fn is_mermaid_fence(info: &str) -> bool {
-    fence_token(info).eq_ignore_ascii_case("mermaid")
-}
-
-fn is_svgbob_fence(info: &str) -> bool {
-    fence_token(info).eq_ignore_ascii_case("svgbob")
-}
-
-fn is_mermaid_attrlist(attrlist: Option<&Attrlist<'_>>) -> bool {
-    let Some(attrlist) = attrlist else {
-        return false;
-    };
-
-    if let Some(style) = attrlist.block_style() {
-        if style.eq_ignore_ascii_case("mermaid") {
-            return true;
-        }
-        if style.eq_ignore_ascii_case("source") || style.eq_ignore_ascii_case("listing") {
-            if let Some(lang) = attrlist.nth_attribute(2).map(|attr| attr.value()) {
-                if lang.eq_ignore_ascii_case("mermaid") {
-                    return true;
-                }
-            }
-        }
-    }
-
-    if let Some(lang) = attrlist
-        .named_attribute("language")
-        .or_else(|| attrlist.named_attribute("source-language"))
-        .map(|attr| attr.value())
-    {
-        if lang.eq_ignore_ascii_case("mermaid") {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn is_svgbob_attrlist(attrlist: Option<&Attrlist<'_>>) -> bool {
-    let Some(attrlist) = attrlist else {
-        return false;
-    };
-
-    if let Some(style) = attrlist.block_style() {
-        if style.eq_ignore_ascii_case("svgbob") {
-            return true;
-        }
-        if style.eq_ignore_ascii_case("source") || style.eq_ignore_ascii_case("listing") {
-            if let Some(lang) = attrlist.nth_attribute(2).map(|attr| attr.value()) {
-                if lang.eq_ignore_ascii_case("svgbob") {
-                    return true;
-                }
-            }
-        }
-    }
-
-    if let Some(lang) = attrlist
-        .named_attribute("language")
-        .or_else(|| attrlist.named_attribute("source-language"))
-        .map(|attr| attr.value())
-    {
-        if lang.eq_ignore_ascii_case("svgbob") {
-            return true;
-        }
-    }
-
-    false
-}
-
-enum SpecialCodeBlock {
-    Mermaid,
-    Svgbob,
-    /// A highlightable fenced block whose source is captured and re-emitted as a
-    /// single pre-rendered, syntax-highlighted HTML event on the closing fence.
-    Highlight {
-        token: String,
-    },
-}
-
-fn render_svgbob_svg(source: &str) -> String {
-    let settings = svgbob::Settings {
-        background: "var(--svgbob-background, transparent)".to_string(),
-        stroke_color: "var(--svgbob-stroke, var(--text))".to_string(),
-        fill_color: "var(--svgbob-fill, var(--text))".to_string(),
-        include_backdrop: false,
-        ..Default::default()
-    };
-    svgbob::to_svg_with_settings(source, &settings)
-}
-
-fn render_plaintext(source: &str) -> String {
-    format!("<pre>{}</pre>", escape_html(source))
-}
-
-fn describe_panic(panic: Box<dyn Any + Send>) -> String {
-    if let Some(s) = panic.downcast_ref::<&str>() {
-        s.to_string()
-    } else if let Some(s) = panic.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic".to_string()
-    }
-}
-
-fn render_markdown(source: &str) -> String {
-    let mut options = MdOptions::empty();
-    options.insert(MdOptions::ENABLE_TABLES);
-    options.insert(MdOptions::ENABLE_FOOTNOTES);
-    let parser = Parser::new_ext(source, options);
-    // Holds the source of the block currently being captured — svgbob (rendered
-    // to SVG) or a highlightable block (rendered to highlighted spans). Both
-    // states are mutually exclusive, so one buffer serves both.
-    let special_block = RefCell::new(None::<SpecialCodeBlock>);
-    let capture_buffer = RefCell::new(String::new());
-    let is_capturing = || {
-        matches!(
-            &*special_block.borrow(),
-            Some(SpecialCodeBlock::Svgbob) | Some(SpecialCodeBlock::Highlight { .. })
-        )
-    };
-    let parser = parser.map(|event| match event {
-        Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-            if is_mermaid_fence(&info) {
-                *special_block.borrow_mut() = Some(SpecialCodeBlock::Mermaid);
-                Event::Html("<pre class=\"mermaid\">".into())
-            } else if is_svgbob_fence(&info) {
-                *special_block.borrow_mut() = Some(SpecialCodeBlock::Svgbob);
-                capture_buffer.borrow_mut().clear();
-                Event::Html("".into())
-            } else if highlight::is_highlightable(fence_token(&info)) {
-                let token = fence_token(&info).to_string();
-                *special_block.borrow_mut() = Some(SpecialCodeBlock::Highlight { token });
-                capture_buffer.borrow_mut().clear();
-                Event::Html("".into())
-            } else {
-                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
-            }
-        }
-        Event::End(TagEnd::CodeBlock) => match special_block.borrow_mut().take() {
-            Some(SpecialCodeBlock::Mermaid) => Event::Html("</pre>".into()),
-            Some(SpecialCodeBlock::Svgbob) => {
-                let source = capture_buffer.borrow().clone();
-                let svg = render_svgbob_svg(&source);
-                Event::Html(format!("<div class=\"svgbob\">{svg}</div>").into())
-            }
-            Some(SpecialCodeBlock::Highlight { token }) => {
-                let code = capture_buffer.borrow();
-                let inner =
-                    highlight::highlight(&token, &code).unwrap_or_else(|| escape_html(&code));
-                Event::Html(
-                    format!(
-                        "<pre class=\"hl\"><code class=\"language-{}\">{inner}</code></pre>\n",
-                        escape_html(&token),
-                    )
-                    .into(),
-                )
-            }
-            None => Event::End(TagEnd::CodeBlock),
-        },
-        Event::Text(text) => {
-            if is_capturing() {
-                capture_buffer.borrow_mut().push_str(&text);
-                Event::Html("".into())
-            } else {
-                Event::Text(text)
-            }
-        }
-        Event::SoftBreak | Event::HardBreak => {
-            if is_capturing() {
-                capture_buffer.borrow_mut().push('\n');
-                Event::Html("".into())
-            } else {
-                event
-            }
-        }
-        _ => event,
-    });
-    let mut html = String::new();
-    md_html::push_html(&mut html, parser);
-    html
 }
 
 fn remove_leading_heading(html: &str) -> String {
@@ -5900,335 +3819,6 @@ fn normalize_timestamp(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-fn parse_date(value: &str) -> Option<i64> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    parse_numeric_date(trimmed)
-        .or_else(|| parse_named_month_date(trimmed))
-        .or_else(|| {
-            chrono::DateTime::parse_from_rfc3339(trimmed)
-                .ok()
-                .map(|dt| dt.timestamp_millis())
-        })
-        .or_else(|| {
-            chrono::DateTime::parse_from_rfc2822(trimmed)
-                .ok()
-                .map(|dt| dt.timestamp_millis())
-        })
-}
-
-fn extract_leading_title(source: &str, format: &DocFormat) -> Option<String> {
-    match format {
-        DocFormat::Asciidoc => extract_asciidoc_leading_title(source),
-        DocFormat::Markdown => extract_markdown_leading_h1(source),
-    }
-}
-
-fn extract_markdown_leading_h1(source: &str) -> Option<String> {
-    let mut lines = source.lines().peekable();
-    let mut in_comment = false;
-
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if in_comment {
-            if trimmed.contains("-->") {
-                in_comment = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("<!--") {
-            in_comment = !trimmed.contains("-->");
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let trimmed_start = line.trim_start();
-        if trimmed_start.starts_with('#') {
-            let hashes = trimmed_start.chars().take_while(|c| *c == '#').count();
-            if hashes >= 1 {
-                let title = trimmed_start.trim_start_matches('#').trim();
-                if !title.is_empty() {
-                    return Some(title.to_string());
-                }
-            }
-            return None;
-        }
-
-        if let Some(underline) = lines.peek() {
-            let underline_trimmed = underline.trim();
-            if !underline_trimmed.is_empty() && underline_trimmed.chars().all(|c| c == '=') {
-                lines.next();
-                return Some(trimmed.to_string()).filter(|title| !title.is_empty());
-            }
-        }
-
-        return None;
-    }
-
-    None
-}
-
-fn extract_asciidoc_leading_title(source: &str) -> Option<String> {
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") || trimmed.starts_with("/*") {
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let leading_equals = trimmed.chars().take_while(|c| *c == '=').count();
-        if leading_equals >= 1 {
-            let title = trimmed.trim_start_matches('=').trim();
-            if !title.is_empty() {
-                return Some(title.to_string());
-            }
-        }
-
-        return None;
-    }
-
-    None
-}
-
-fn extract_spec_id(name: &str) -> Option<String> {
-    // Single source of truth, shared with the package builder/reader so that
-    // `list`/`build` discovery and `push` bundling assign identical ids.
-    dossiers::bundle::extract_spec_id(name)
-}
-
-fn display_name_from_dir(dir_name: &str) -> String {
-    lazy_static! {
-        static ref NAME_PREFIX_RE: Regex = Regex::new(r"^(?:[A-Za-z]+[-_])?\d+[-_]").unwrap();
-    }
-
-    let cleaned = NAME_PREFIX_RE
-        .replace(dir_name, "")
-        .trim_end_matches(".md")
-        .trim_end_matches(".markdown")
-        .trim_end_matches(".adoc")
-        .trim_end_matches(".asciidoc")
-        .to_string();
-    if cleaned.is_empty() {
-        dir_name.to_string()
-    } else {
-        cleaned
-    }
-}
-
-fn find_doc_file(dir: &Path) -> Result<(PathBuf, DocFormat)> {
-    let mut asciidoc_files = Vec::new();
-    let mut markdown_files = Vec::new();
-
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-
-        match ext.as_str() {
-            "adoc" | "asciidoc" => asciidoc_files.push(path),
-            "md" | "markdown" => markdown_files.push(path),
-            _ => {}
-        }
-    }
-
-    if let Some(path) = markdown_files.into_iter().min() {
-        return Ok((path, DocFormat::Markdown));
-    }
-    if let Some(path) = asciidoc_files.into_iter().min() {
-        return Ok((path, DocFormat::Asciidoc));
-    }
-
-    bail!(
-        "No spec document found in {} (expected .md/.markdown or .adoc/.asciidoc file)",
-        dir.display()
-    );
-}
-
-fn parse_numeric_date(input: &str) -> Option<i64> {
-    lazy_static! {
-        static ref NUMERIC_RE: Regex = Regex::new(
-            r"(?xi)^\(?(\d{4})-(\d{2})-(\d{2})\)?(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$|^(\d{1,4})[/. -](\d{1,2})[/. -](\d{1,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$"
-        )
-        .unwrap();
-    }
-
-    let input_trimmed = input.trim();
-    let caps = NUMERIC_RE.captures(input_trimmed)?;
-
-    // ISO yyyy-mm-dd (with optional parentheses) possibly with time
-    if let (Some(y), Some(m), Some(d)) = (caps.get(1), caps.get(2), caps.get(3)) {
-        let hour = caps.get(4).map(|m| m.as_str());
-        let minute = caps.get(5).map(|m| m.as_str());
-        let second_part = caps.get(6).map(|m| m.as_str());
-        let time = parse_time_parts(hour, minute, second_part);
-        return build_utc_timestamp(
-            y.as_str().parse().ok()?,
-            m.as_str().parse().ok()?,
-            d.as_str().parse().ok()?,
-            time,
-        );
-    }
-
-    let first = caps.get(7)?.as_str();
-    let second = caps.get(8)?.as_str();
-    let third = caps.get(9)?.as_str();
-    let hour = caps.get(10).map(|m| m.as_str());
-    let minute = caps.get(11).map(|m| m.as_str());
-    let second_part = caps.get(12).map(|m| m.as_str());
-
-    let time = parse_time_parts(hour, minute, second_part);
-
-    if first.len() == 4 {
-        return build_utc_timestamp(
-            first.parse().ok()?,
-            second.parse().ok()?,
-            third.parse().ok()?,
-            time,
-        );
-    }
-
-    if third.len() == 4 {
-        let first_num: i32 = first.parse().ok()?;
-        let second_num: i32 = second.parse().ok()?;
-        let year: i32 = third.parse().ok()?;
-
-        if first_num > 12 {
-            return build_utc_timestamp(year, second_num, first_num, time);
-        }
-
-        if second_num > 12 {
-            return build_utc_timestamp(year, first_num, second_num, time);
-        }
-
-        return build_utc_timestamp(year, second_num, first_num, time);
-    }
-
-    None
-}
-
-fn parse_named_month_date(input: &str) -> Option<i64> {
-    lazy_static! {
-        static ref MONTH_FIRST_RE: Regex = Regex::new(
-            r"(?iu)^([\p{L}.]+)\s+(\d{1,2})(?:,)?\s+(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$"
-        )
-        .unwrap();
-        static ref DAY_FIRST_RE: Regex = Regex::new(
-            r"(?iu)^(\d{1,2})\s+([\p{L}.]+)\s+(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$"
-        )
-        .unwrap();
-    }
-
-    if let Some(caps) = MONTH_FIRST_RE.captures(input) {
-        let month = lookup_month_index(caps.get(1)?.as_str())?;
-        let day: i32 = caps.get(2)?.as_str().parse().ok()?;
-        let year: i32 = caps.get(3)?.as_str().parse().ok()?;
-        let time = parse_time_parts(
-            caps.get(4).map(|m| m.as_str()),
-            caps.get(5).map(|m| m.as_str()),
-            caps.get(6).map(|m| m.as_str()),
-        );
-        return build_utc_timestamp(year, month, day, time);
-    }
-
-    if let Some(caps) = DAY_FIRST_RE.captures(input) {
-        let day: i32 = caps.get(1)?.as_str().parse().ok()?;
-        let month = lookup_month_index(caps.get(2)?.as_str())?;
-        let year: i32 = caps.get(3)?.as_str().parse().ok()?;
-        let time = parse_time_parts(
-            caps.get(4).map(|m| m.as_str()),
-            caps.get(5).map(|m| m.as_str()),
-            caps.get(6).map(|m| m.as_str()),
-        );
-        return build_utc_timestamp(year, month, day, time);
-    }
-
-    None
-}
-
-fn lookup_month_index(raw: &str) -> Option<i32> {
-    lazy_static! {
-        static ref MONTHS: HashMap<String, i32> = HashMap::from([
-            ("january".into(), 1),
-            ("jan".into(), 1),
-            ("januar".into(), 1),
-            ("february".into(), 2),
-            ("feb".into(), 2),
-            ("februar".into(), 2),
-            ("march".into(), 3),
-            ("mar".into(), 3),
-            ("marz".into(), 3),
-            ("maerz".into(), 3),
-            ("april".into(), 4),
-            ("apr".into(), 4),
-            ("may".into(), 5),
-            ("mai".into(), 5),
-            ("june".into(), 6),
-            ("jun".into(), 6),
-            ("juni".into(), 6),
-            ("july".into(), 7),
-            ("jul".into(), 7),
-            ("juli".into(), 7),
-            ("august".into(), 8),
-            ("aug".into(), 8),
-            ("september".into(), 9),
-            ("sep".into(), 9),
-            ("sept".into(), 9),
-            ("october".into(), 10),
-            ("oct".into(), 10),
-            ("oktober".into(), 10),
-            ("okt".into(), 10),
-            ("november".into(), 11),
-            ("nov".into(), 11),
-            ("december".into(), 12),
-            ("dec".into(), 12),
-            ("dezember".into(), 12),
-            ("dez".into(), 12),
-        ]);
-    }
-
-    let normalized = raw
-        .nfkd()
-        .filter(|c| !is_combining_mark(*c))
-        .collect::<String>()
-        .to_lowercase()
-        .replace('.', "");
-
-    MONTHS.get(&normalized).copied()
-}
-
-fn parse_time_parts(
-    hour: Option<&str>,
-    minute: Option<&str>,
-    second: Option<&str>,
-) -> (u32, u32, u32) {
-    let h = hour.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-    let m = minute.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-    let s = second.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-    (h, m, s)
-}
-
-fn build_utc_timestamp(year: i32, month: i32, day: i32, (h, m, s): (u32, u32, u32)) -> Option<i64> {
-    let date = NaiveDate::from_ymd_opt(year, month as u32, day.try_into().ok()?)?;
-    let dt = date.and_hms_opt(h, m, s)?;
-    Some(dt.and_utc().timestamp_millis())
-}
-
 fn format_spec_date(timestamp: Option<i64>, include_time: bool) -> Option<String> {
     let ts = timestamp?;
     let dt = Local.timestamp_millis_opt(ts).single()?;
@@ -6306,53 +3896,6 @@ fn resolve_site_name(_project_root: &Path, project_config: &ProjectConfiguration
     }
 
     "Dossiers".into()
-}
-
-fn resolve_config_path(project_root: &Path, override_path: Option<&Path>) -> Option<PathBuf> {
-    override_path.map(|p| p.to_path_buf()).or_else(|| {
-        let default = project_root.join("dossiers.toml");
-        default.exists().then_some(default)
-    })
-}
-
-fn load_project_configuration(
-    project_root: &Path,
-    override_path: Option<&Path>,
-) -> ProjectConfiguration {
-    let config_path = resolve_config_path(project_root, override_path);
-
-    let Some(path) = config_path else {
-        return ProjectConfiguration::default();
-    };
-
-    let raw = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(err) => {
-            eprintln!(
-                "Warning: failed to read project configuration at {}: {err}",
-                path.display()
-            );
-            return ProjectConfiguration::default();
-        }
-    };
-
-    match parse_toml_config(&raw, &path) {
-        Ok(value) => ProjectConfiguration::from_json_value(&value),
-        Err(err) => {
-            eprintln!(
-                "Warning: failed to parse project configuration at {}: {err}",
-                path.display()
-            );
-            ProjectConfiguration::default()
-        }
-    }
-}
-
-fn parse_toml_config(raw: &str, path: &Path) -> Result<Value, String> {
-    toml::from_str::<toml::Value>(raw)
-        .map_err(|err| format!("TOML parse error: {err}"))
-        .and_then(|value| serde_json::to_value(value).map_err(|err| err.to_string()))
-        .map_err(|err| format!("failed to parse config {}: {err}", path.display()))
 }
 
 fn validate_project_config_for_check(
@@ -7116,143 +4659,6 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn resolve_meta_fields_covers_markdown_url_and_link_format() {
-        let fields = vec![
-            ExtraMetadataField {
-                name: "RFC PR".into(),
-                type_hint: MetadataValueType::Markdown,
-                required: false,
-                display_name: None,
-                link_format: None,
-                aliases: vec![],
-            },
-            ExtraMetadataField {
-                name: "React Issue".into(),
-                type_hint: MetadataValueType::Url,
-                required: false,
-                display_name: None,
-                link_format: None,
-                aliases: vec![],
-            },
-            ExtraMetadataField {
-                name: "Tracking".into(),
-                type_hint: MetadataValueType::String,
-                required: false,
-                display_name: Some("Issue".into()),
-                link_format: Some("https://bugs.example/{value}".into()),
-                aliases: vec![],
-            },
-        ];
-        let mut extra: HashMap<String, Value> = HashMap::new();
-        extra.insert(
-            "RFC PR".into(),
-            Value::String("<p><a href=\"https://x/1\">rfc#1</a></p>".into()),
-        );
-        extra.insert(
-            "React Issue".into(),
-            Value::String("https://github.com/facebook/react/issues/7678".into()),
-        );
-        extra.insert("Tracking".into(), Value::String("PROJ 12".into()));
-
-        let resolved = resolve_meta_fields(&extra, &fields);
-        let by_label = |label: &str| {
-            resolved
-                .iter()
-                .find(|f| f.label == label)
-                .unwrap_or_else(|| panic!("missing field {label}"))
-                .clone()
-        };
-
-        // Markdown: pre-rendered HTML, no href.
-        let md = by_label("RFC PR");
-        assert!(md.html);
-        assert!(md.href.is_none());
-        assert!(md.value.contains("<a href=\"https://x/1\">"));
-
-        // Url: linked to itself, verbatim (no percent-encoding), not HTML.
-        let url = by_label("React Issue");
-        assert!(!url.html);
-        assert_eq!(
-            url.href.as_deref(),
-            Some("https://github.com/facebook/react/issues/7678")
-        );
-        assert_eq!(url.value, "https://github.com/facebook/react/issues/7678");
-
-        // link_format: value substituted (and percent-encoded) into the template.
-        let lf = by_label("Issue");
-        assert_eq!(lf.href.as_deref(), Some("https://bugs.example/PROJ%2012"));
-        assert_eq!(lf.value, "PROJ 12");
-    }
-
-    #[test]
-    fn renders_basic_asciidoc() {
-        let renderer = DocRenderer::new();
-        let src = "= Test Doc\n\nA paragraph with *bold* text.";
-        let html = renderer
-            .render_asciidoc(src)
-            .expect("asciidoc render succeeds");
-
-        assert!(
-            html.contains("<p>A paragraph with <strong>bold</strong> text.</p>"),
-            "html should include rendered paragraph, got: {html}"
-        );
-        assert!(
-            html.contains("<h1"),
-            "doctype title should be present, got: {html}"
-        );
-    }
-
-    #[test]
-    fn fenced_code_block_is_syntax_highlighted() {
-        let html = render_markdown("```rust\nfn main() {}\n```\n");
-        assert!(
-            html.contains("<pre class=\"hl\">"),
-            "not highlighted: {html}"
-        );
-        assert!(html.contains("class=\"hl-"), "no scope spans: {html}");
-        assert!(
-            html.contains("class=\"language-rust\""),
-            "lang lost: {html}"
-        );
-    }
-
-    #[test]
-    fn mermaid_code_block_passes_through_untouched() {
-        // Diagram blocks are rendered client-side from raw source, so they must
-        // keep the `mermaid` marker and must not be highlighted.
-        let html = render_markdown("```mermaid\ngraph TD; A-->B;\n```\n");
-        assert!(
-            html.contains("class=\"mermaid\""),
-            "mermaid marker lost: {html}"
-        );
-        assert!(
-            !html.contains("class=\"hl-"),
-            "mermaid was highlighted: {html}"
-        );
-        assert!(html.contains("graph TD"), "mermaid source lost: {html}");
-    }
-
-    #[test]
-    fn svgbob_code_block_renders_svg_not_highlighted() {
-        // svgbob is rendered server-side to inline SVG and must not be treated
-        // as a highlightable language.
-        let html = render_markdown("```svgbob\n+--+\n|  |\n+--+\n```\n");
-        assert!(html.contains("class=\"svgbob\""), "no svgbob div: {html}");
-        assert!(html.contains("<svg"), "svgbob svg missing: {html}");
-        assert!(!html.contains("class=\"hl-"), "svgbob highlighted: {html}");
-    }
-
-    #[test]
-    fn unknown_language_renders_as_plain_escaped_code() {
-        let html = render_markdown("```\n<not code>\n```\n");
-        assert!(
-            !html.contains("class=\"hl-"),
-            "plain block highlighted: {html}"
-        );
-        assert!(html.contains("&lt;not code&gt;"), "not escaped: {html}");
-    }
-
-    #[test]
     fn reloadable_state_reloads_documents_on_each_call() {
         let temp_root = std::env::temp_dir().join(format!(
             "dossiers-reload-{}",
@@ -7412,61 +4818,5 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_root);
-    }
-
-    #[test]
-    fn within_spec_dir_handles_flat_and_dir_specs() {
-        // Flat single-file spec: the file is its own "directory".
-        assert_eq!(
-            within_spec_dir(Path::new("0002-context.md"), Path::new("0002-context.md")),
-            Some("0002-context.md".to_string())
-        );
-        // Directory spec: source and nested asset resolve beneath the dir.
-        assert_eq!(
-            within_spec_dir(Path::new("0001-auth/spec.md"), Path::new("0001-auth")),
-            Some("spec.md".to_string())
-        );
-        assert_eq!(
-            within_spec_dir(Path::new("0001-auth/img/flow.png"), Path::new("0001-auth")),
-            Some("img/flow.png".to_string())
-        );
-        // A file belonging to a different spec is rejected.
-        assert_eq!(
-            within_spec_dir(Path::new("0009-other/spec.md"), Path::new("0001-auth")),
-            None
-        );
-    }
-
-    #[test]
-    fn pr_spec_dir_name_forces_target_id_prefix() {
-        // Template-numbered PR file remapped to the PR number keeps the slug
-        // but adopts the target id so extract_spec_id recovers it.
-        let name = pr_spec_dir_name("0134", Path::new("0000-my-feature.md"));
-        assert_eq!(name, "0134-my-feature");
-        assert_eq!(extract_spec_id(&name).as_deref(), Some("0134"));
-
-        // A revision of an existing spec keeps its directory name unchanged.
-        let name = pr_spec_dir_name("0123", Path::new("0123-server-components"));
-        assert_eq!(name, "0123-server-components");
-        assert_eq!(extract_spec_id(&name).as_deref(), Some("0123"));
-
-        // No usable slug falls back to a `-pr` suffix.
-        let name = pr_spec_dir_name("0055", Path::new("0000.md"));
-        assert_eq!(name, "0055-pr");
-        assert_eq!(extract_spec_id(&name).as_deref(), Some("0055"));
-    }
-
-    #[test]
-    fn bundle_format_from_path_recognizes_doc_extensions() {
-        use dossiers::bundle::DocFormat;
-        assert!(matches!(
-            bundle_format_from_path("spec.md"),
-            Some(DocFormat::Markdown)
-        ));
-        assert!(matches!(
-            bundle_format_from_path("spec.adoc"),
-            Some(DocFormat::Asciidoc)
-        ));
-        assert!(bundle_format_from_path("diagram.png").is_none());
     }
 }
