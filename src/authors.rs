@@ -49,10 +49,11 @@ impl AuthorResolver {
     /// Resolve every unique addition-commit SHA across `seeds` via the GitHub
     /// commits API (deduplicated, one call per SHA), building a sha→identity
     /// cache plus an email→GitHub-account map that other specs' frontmatter
-    /// authors can be matched against. GitHub failures are logged and skipped.
+    /// authors can be matched against. GitHub failures are recorded in `warnings` and skipped.
     pub fn from_github<'a>(
         client: &GithubClient,
         seeds: impl Iterator<Item = &'a AuthorSeed>,
+        warnings: &mut Vec<String>,
     ) -> Self {
         let mut by_sha: HashMap<String, CommitIdentity> = HashMap::new();
         for seed in seeds {
@@ -65,9 +66,9 @@ impl AuthorResolver {
                         by_sha.insert(sha.to_string(), identity);
                     }
                     Err(err) => {
-                        eprintln!(
+                        warnings.push(format!(
                             "Warning: could not resolve commit {sha} for author avatar: {err}"
-                        );
+                        ));
                         by_sha.insert(sha.to_string(), CommitIdentity::default());
                     }
                 }

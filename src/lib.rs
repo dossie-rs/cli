@@ -1,4 +1,10 @@
 pub mod authors;
 pub mod bundle;
+pub mod document;
 pub mod git_utils;
 pub mod github;
+pub mod highlight;
+pub mod metadata;
+pub mod package;
+pub mod render;
+pub mod specs;

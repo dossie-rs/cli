@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use serde_yaml::{Mapping as YamlMapping, Value as YamlValue};
 
-use crate::{extract_leading_title, normalize_authors, DocFormat, Link};
+use crate::document::{extract_leading_title, normalize_authors, DocFormat, Link};
 
 #[derive(Debug, Clone, Default)]
 pub struct DocumentMetadata {
@@ -280,7 +280,7 @@ impl MetadataReader {
         &self.config.extra_metadata_fields
     }
 
-    pub(crate) fn default_status(&self) -> String {
+    pub fn default_status(&self) -> String {
         self.config
             .default_status
             .clone()
@@ -288,7 +288,7 @@ impl MetadataReader {
             .unwrap_or_else(|| "PUBLISHED".to_string())
     }
 
-    pub(crate) fn new_status(&self) -> String {
+    pub fn new_status(&self) -> String {
         self.config
             .new_status
             .clone()
@@ -296,7 +296,7 @@ impl MetadataReader {
             .unwrap_or_else(|| "DRAFT".to_string())
     }
 
-    pub(crate) fn resolve_status(&self, provided: Option<String>, git_managed: bool) -> String {
+    pub fn resolve_status(&self, provided: Option<String>, git_managed: bool) -> String {
         provided.unwrap_or_else(|| {
             if git_managed {
                 self.default_status()
