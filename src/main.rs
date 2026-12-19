@@ -2312,20 +2312,7 @@ fn build_pr_spec_version(
             fs::create_dir_all(parent)?;
         }
 
-        let bytes = if let Some(raw_url) = file.raw_url.as_deref() {
-            match client.download_bytes(raw_url) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    eprintln!(
-                        "Warning: raw download failed for {} (PR #{}): {err}; falling back to contents API.",
-                        file.filename, pull.number
-                    );
-                    client.download_file_at_ref(&file.filename, &pull.head_sha)?
-                }
-            }
-        } else {
-            client.download_file_at_ref(&file.filename, &pull.head_sha)?
-        };
+        let bytes = client.download_file_at_ref(&file.filename, &pull.head_sha)?;
 
         fs::write(&target_path, &bytes)
             .with_context(|| format!("writing PR file {}", target_path.display()))?;

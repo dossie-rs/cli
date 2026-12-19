@@ -221,26 +221,37 @@ impl GithubClient {
         Ok(bytes.to_vec())
     }
 
+    /// The bytes of `path` (repository-relative, `/`-separated) at `reference`,
+    /// fetched from the contents API with the raw media type. That is a single
+    /// authenticated request that works for private repositories and GitHub
+    /// Enterprise alike, unlike the `github.com/{repo}/raw/...` URLs the pull
+    /// files listing reports, which reject API tokens for private repositories.
     pub fn download_file_at_ref(&self, path: &str, reference: &str) -> Result<Vec<u8>> {
-        let url = self.api_url(&format!("contents/{path}"));
+        let url = self.contents_url(path)?;
         let response = self
             .client
             .get(url)
+            .header(ACCEPT, "application/vnd.github.raw")
             .query(&[("ref", reference)])
             .send()
             .with_context(|| format!("requesting contents for {path} at {reference}"))?
             .error_for_status()
             .with_context(|| format!("requesting contents for {path} at {reference}"))?;
+        let bytes = response
+            .bytes()
+            .with_context(|| format!("reading contents for {path} at {reference}"))?;
+        Ok(bytes.to_vec())
+    }
 
-        let content: ContentResponse = response.json().with_context(|| {
-            format!("parsing content metadata for {path} at reference {reference}")
-        })?;
-
-        let Some(download_url) = content.download_url else {
-            anyhow::bail!("no download url for {path} at {reference}")
-        };
-
-        self.download_bytes(&download_url)
+    /// `repos/{owner}/{repo}/contents/{path}` with each path segment
+    /// percent-encoded, so names with spaces, `#` or `?` address the file.
+    fn contents_url(&self, path: &str) -> Result<reqwest::Url> {
+        let mut url = reqwest::Url::parse(&self.api_url("contents"))
+            .with_context(|| format!("invalid GitHub API base {:?}", self.api_base))?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("GitHub API base {:?} cannot hold a path", self.api_base))?
+            .extend(path.split('/').filter(|segment| !segment.is_empty()));
+        Ok(url)
     }
 
     fn api_url(&self, path: &str) -> String {
@@ -351,11 +362,6 @@ struct FileResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct ContentResponse {
-    download_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct UserRef {
     login: String,
     #[serde(default)]
@@ -424,5 +430,61 @@ mod tests {
             client.api_url("/pulls/1/files"),
             "http://127.0.0.1:9999/api/v3/repos/acme/specs/pulls/1/files"
         );
+    }
+
+    /// Serve one HTTP request on a local port with `body`, handing the raw
+    /// request head back through the join handle.
+    fn serve_once(body: &'static [u8]) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/api/v3", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let mut stream = reader.into_inner();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            head
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn download_file_at_ref_fetches_raw_contents_in_one_request() {
+        let (base, server) = serve_once(&[137, 80, 78, 71]);
+        let client =
+            GithubClient::with_api_url(GithubRepo::new("acme", "specs"), "tok", Some(&base))
+                .unwrap();
+        let bytes = client
+            .download_file_at_ref("0001-auth/attachments/flow #1.png", "abc123")
+            .unwrap();
+        assert_eq!(bytes, [137, 80, 78, 71]);
+
+        let head = server.join().unwrap().to_ascii_lowercase();
+        assert!(
+            head.starts_with(
+                "get /api/v3/repos/acme/specs/contents/0001-auth/attachments/flow%20%231.png?ref=abc123 "
+            ),
+            "{head}"
+        );
+        assert!(
+            head.contains("accept: application/vnd.github.raw\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("authorization: bearer tok\r\n"), "{head}");
     }
 }

@@ -211,7 +211,6 @@ fn gather_pr_changes(
                 &pull,
                 &files,
                 target,
-                warnings,
             ) {
                 Ok(Some(built)) => {
                     spec_changes.extend(built.spec_changes);
@@ -282,7 +281,6 @@ fn build_pr_change_target(
     pull: &GithubPull,
     files: &[GithubFile],
     target: &SpecTarget,
-    warnings: &mut Vec<String>,
 ) -> Result<Option<BuiltPrTarget>> {
     let spec_dir_rel = target.spec_relative_dir.as_path();
 
@@ -332,7 +330,7 @@ fn build_pr_change_target(
     let (source_path, format, source_bytes) = if let Some((within, file)) =
         docs.first().map(|d| (d.0.clone(), d.1))
     {
-        let bytes = download_pr_file(client, file, &pull.head_sha, warnings)?;
+        let bytes = client.download_file_at_ref(&file.filename, &pull.head_sha)?;
         let format = bundle_format_from_path(&within).expect("candidate doc has a doc extension");
         (within, format, bytes)
     } else if let Some((within, format, bytes)) = load_baseline_source(spec_root, spec_dir_rel) {
@@ -357,7 +355,7 @@ fn build_pr_change_target(
         if source_within.as_ref() == Some(within) {
             continue;
         }
-        let bytes = download_pr_file(client, file, &pull.head_sha, warnings)?;
+        let bytes = client.download_file_at_ref(&file.filename, &pull.head_sha)?;
         assets.push(crate::bundle::Asset {
             path: within.clone(),
             content_type: None,
@@ -524,24 +522,6 @@ fn pr_spec_dir_name(spec_id: &str, spec_dir_rel: &Path) -> String {
     } else {
         format!("{spec_id}-{suffix}")
     }
-}
-
-fn download_pr_file(
-    client: &GithubClient,
-    file: &GithubFile,
-    head_sha: &str,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<u8>> {
-    if let Some(raw_url) = file.raw_url.as_deref() {
-        match client.download_bytes(raw_url) {
-            Ok(bytes) => return Ok(bytes),
-            Err(err) => warnings.push(format!(
-                "Warning: raw download failed for {} ({err}); falling back to contents API.",
-                file.filename
-            )),
-        }
-    }
-    client.download_file_at_ref(&file.filename, head_sha)
 }
 
 /// Read the local baseline source document for a spec directory, used when a PR
