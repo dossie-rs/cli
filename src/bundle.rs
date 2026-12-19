@@ -255,6 +255,11 @@ pub struct PrSpecMeta {
     /// out, so every `line` indexes into the shipped source.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_threads: Vec<ReviewThread>,
+    /// Repository-relative path of the spec's source document on the PR head,
+    /// when the PR changes it: the `path` GitHub review comments on the
+    /// document are addressed to. Absent when the PR leaves the source alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_path: Option<String>,
 }
 
 /// A PR review conversation on a spec's source document, either on a range of
@@ -953,6 +958,7 @@ mod tests {
                     updated: DateTime::<Utc>::from_timestamp(1_700_000_200, 0),
                     links: vec![],
                     fields: vec![],
+                    source_repo_path: Some("specs/0001-auth/auth.md".into()),
                     review_threads: vec![ReviewThread {
                         id: 7,
                         start_line: Some(3),
@@ -1041,6 +1047,10 @@ mod tests {
         assert_eq!(pr.spec_meta[0].spec_id, "0001");
         assert_eq!(pr.spec_meta[0].title, "Authentication (rewrite)");
         assert_eq!(pr.spec_meta[0].authors, vec!["octocat".to_string()]);
+        assert_eq!(
+            pr.spec_meta[0].source_repo_path.as_deref(),
+            Some("specs/0001-auth/auth.md")
+        );
         assert_eq!(
             pr.spec_meta[0].authors_meta,
             vec![Author {

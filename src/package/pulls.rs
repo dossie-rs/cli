@@ -357,6 +357,9 @@ fn build_pr_change_target(
         .first()
         .map(|(_, file)| review_threads_for_path(review_threads, &file.filename))
         .unwrap_or_default();
+    // Where review comments on the document go: only a source the PR changes
+    // is part of its diff.
+    let source_repo_path = docs.first().map(|(_, file)| file.filename.clone());
     let (source_path, format, source_bytes) = if let Some((within, file)) =
         docs.first().map(|d| (d.0.clone(), d.1))
     {
@@ -490,6 +493,7 @@ fn build_pr_change_target(
             links,
             fields,
             review_threads,
+            source_repo_path,
         }),
     }))
 }
