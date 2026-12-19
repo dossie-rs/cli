@@ -249,6 +249,45 @@ pub struct PrSpecMeta {
     /// Producer-resolved, render-ready extra metadata rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<MetaField>,
+    /// Pull request review comment threads on this spec's source document as
+    /// it appears on the PR head. Outdated threads (whose lines no longer
+    /// exist on the head) and comments on the base side of the diff are left
+    /// out, so every `line` indexes into the shipped source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_threads: Vec<ReviewThread>,
+}
+
+/// A PR review conversation on a spec's source document, either on a range of
+/// its lines or on the file as a whole: the root review comment plus its
+/// replies, oldest first.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReviewThread {
+    /// GitHub id of the root comment; stable for the life of the thread.
+    pub id: u64,
+    /// First line (1-based) of a multi-line comment; absent for one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    /// Last (or only) commented line, 1-based, in the PR head's source file.
+    /// Absent for a comment on the whole file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// The conversation was marked resolved on GitHub.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolved: bool,
+    pub comments: Vec<ReviewComment>,
+}
+
+/// One comment in a [`ReviewThread`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReviewComment {
+    pub id: u64,
+    /// GitHub account that wrote the comment (`name` is the login).
+    pub author: Author,
+    /// Comment body as GitHub-flavoured Markdown, untrusted.
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+    /// Link to the comment on GitHub.
+    pub url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -914,6 +953,23 @@ mod tests {
                     updated: DateTime::<Utc>::from_timestamp(1_700_000_200, 0),
                     links: vec![],
                     fields: vec![],
+                    review_threads: vec![ReviewThread {
+                        id: 7,
+                        start_line: Some(3),
+                        line: Some(5),
+                        resolved: true,
+                        comments: vec![ReviewComment {
+                            id: 7,
+                            author: Author {
+                                name: "hubot".into(),
+                                avatar_url: None,
+                                url: Some("https://github.com/hubot".into()),
+                            },
+                            body: "Why *not* OAuth?".into(),
+                            created_at: DateTime::<Utc>::from_timestamp(1_700_000_300, 0).unwrap(),
+                            url: "https://github.com/acme/specs/pull/42#discussion_r7".into(),
+                        }],
+                    }],
                 }],
                 spec_changes: vec![
                     SpecChange::Upsert(Spec {
@@ -992,6 +1048,10 @@ mod tests {
                 avatar_url: Some("https://avatars.githubusercontent.com/u/583231".into()),
                 url: Some("https://github.com/octocat".into()),
             }]
+        );
+        assert_eq!(
+            pr.spec_meta[0].review_threads,
+            sample_package().pr_changes[0].spec_meta[0].review_threads
         );
 
         let upserts: Vec<&Spec> = pr

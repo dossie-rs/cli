@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 
 use crate::document::{display_name_from_dir, find_doc_file, parse_date, DocFormat};
 use crate::git_utils::open_git_repository;
-use crate::github::{GithubClient, GithubFile, GithubPull};
+use crate::github::{
+    GithubClient, GithubFile, GithubPull, GithubReviewComment, GithubReviewThread,
+};
 use crate::metadata::{MetadataReader, ProjectConfiguration};
 use crate::specs::{
     extract_spec_id, metadata_extra_to_json, resolve_meta_fields, resolve_meta_links,
@@ -198,6 +200,26 @@ fn gather_pr_changes(
             continue;
         };
 
+        // Review comments can only sit on files the PR changed, so a PR that
+        // touches no document has none worth fetching. A failure costs the
+        // highlights, not the preview.
+        let touches_doc = files
+            .iter()
+            .any(|f| f.status != "removed" && bundle_format_from_path(&f.filename).is_some());
+        let review_threads = if touches_doc {
+            client
+                .list_pull_review_threads(pull.number)
+                .unwrap_or_else(|err| {
+                    warnings.push(format!(
+                        "Warning: PR #{}: review comments unavailable: {err}",
+                        pull.number
+                    ));
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
+
         let mut spec_changes: Vec<crate::bundle::SpecChange> = Vec::new();
         let mut asset_changes: Vec<crate::bundle::AssetChange> = Vec::new();
         let mut spec_meta: Vec<crate::bundle::PrSpecMeta> = Vec::new();
@@ -210,6 +232,7 @@ fn gather_pr_changes(
                 spec_root_relative,
                 &pull,
                 &files,
+                &review_threads,
                 target,
             ) {
                 Ok(Some(built)) => {
@@ -280,6 +303,7 @@ fn build_pr_change_target(
     spec_root_relative: &Path,
     pull: &GithubPull,
     files: &[GithubFile],
+    review_threads: &[GithubReviewThread],
     target: &SpecTarget,
 ) -> Result<Option<BuiltPrTarget>> {
     let spec_dir_rel = target.spec_relative_dir.as_path();
@@ -327,6 +351,12 @@ fn build_pr_change_target(
     // Source document: the PR's version if it changed one, else the local
     // baseline so the revision still renders.
     let source_within = docs.first().map(|d| d.0.clone());
+    // Review comments anchor to the changed source file's head lines; an
+    // unchanged (baseline) source cannot carry any.
+    let review_threads = docs
+        .first()
+        .map(|(_, file)| review_threads_for_path(review_threads, &file.filename))
+        .unwrap_or_default();
     let (source_path, format, source_bytes) = if let Some((within, file)) =
         docs.first().map(|d| (d.0.clone(), d.1))
     {
@@ -459,8 +489,69 @@ fn build_pr_change_target(
             updated,
             links,
             fields,
+            review_threads,
         }),
     }))
+}
+
+/// The review threads on `path` in package form, keeping those that still
+/// point into the PR head's version of the file: line comments on the head
+/// side whose lines still exist, and file-level comments. Outdated threads and
+/// comments on removed (`LEFT`) lines are dropped.
+fn review_threads_for_path(
+    threads: &[GithubReviewThread],
+    path: &str,
+) -> Vec<crate::bundle::ReviewThread> {
+    let to_wire = |c: &GithubReviewComment| {
+        let name = c.author.clone().unwrap_or_else(|| "ghost".to_string());
+        let url = c
+            .author_url
+            .clone()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| format!("https://github.com/{name}"));
+        crate::bundle::ReviewComment {
+            id: c.id,
+            author: crate::bundle::Author {
+                name,
+                avatar_url: c.avatar_url.clone().filter(|u| !u.is_empty()),
+                url: Some(url),
+            },
+            body: c.body.clone(),
+            created_at: c.created_at,
+            url: c.html_url.clone(),
+        }
+    };
+
+    let mut out: Vec<crate::bundle::ReviewThread> = threads
+        .iter()
+        .filter(|t| t.path == path)
+        .filter_map(|t| {
+            let (start_line, line) = if t.file_level {
+                (None, None)
+            } else {
+                let on_head = !t
+                    .side
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("LEFT"));
+                let line = t.line.filter(|l| *l > 0 && on_head && !t.outdated)?;
+                (t.start_line.filter(|s| *s > 0 && *s < line), Some(line))
+            };
+            let mut comments: Vec<_> = t.comments.iter().map(to_wire).collect();
+            comments.sort_by_key(|c| (c.created_at, c.id));
+            Some(crate::bundle::ReviewThread {
+                // The oldest comment is the thread's root.
+                id: comments.first()?.id,
+                start_line,
+                line,
+                resolved: t.resolved,
+                comments,
+            })
+        })
+        .collect();
+
+    // File-level threads first, then by position.
+    out.sort_by_key(|t| (t.line.is_some(), t.start_line.or(t.line), t.line, t.id));
+    out
 }
 
 /// Path of `relative_path` within a spec directory `spec_dir_rel`, both taken
@@ -661,6 +752,78 @@ mod tests {
         let name = pr_spec_dir_name("0055", Path::new("0000.md"));
         assert_eq!(name, "0055-pr");
         assert_eq!(extract_spec_id(&name).as_deref(), Some("0055"));
+    }
+
+    fn thread(id: u64, path: &str, line: Option<u32>) -> GithubReviewThread {
+        GithubReviewThread {
+            path: path.into(),
+            line,
+            start_line: None,
+            side: Some("RIGHT".into()),
+            file_level: false,
+            outdated: line.is_none(),
+            resolved: false,
+            comments: vec![comment(id)],
+        }
+    }
+
+    fn comment(id: u64) -> GithubReviewComment {
+        GithubReviewComment {
+            id,
+            author: Some(format!("user{id}")),
+            avatar_url: None,
+            author_url: None,
+            body: format!("comment {id}"),
+            created_at: chrono::DateTime::from_timestamp(1_700_000_000 + id as i64, 0).unwrap(),
+            html_url: format!("https://github.com/acme/specs/pull/1#discussion_r{id}"),
+        }
+    }
+
+    #[test]
+    fn review_threads_keep_head_lines_and_file_comments() {
+        let doc = "specs/0001-auth/spec.md";
+        let mut multi = thread(1, doc, Some(12));
+        multi.start_line = Some(10);
+        multi.resolved = true;
+        // Replies arrive out of order; the package lists them oldest first.
+        multi.comments.insert(0, comment(3));
+        let mut left = thread(5, doc, Some(3));
+        left.side = Some("LEFT".into());
+        let mut file = thread(8, doc, None);
+        file.file_level = true;
+        file.outdated = false;
+        let mut stale = thread(9, doc, Some(7));
+        stale.outdated = true;
+        let threads = vec![
+            multi,
+            thread(2, doc, Some(4)),
+            thread(4, doc, None), // outdated
+            left,                 // removed line
+            thread(6, "specs/0001-auth/other.md", Some(1)),
+            file,
+            stale,
+        ];
+
+        let out = review_threads_for_path(&threads, doc);
+        let shape: Vec<_> = out
+            .iter()
+            .map(|t| (t.id, t.start_line, t.line, t.resolved))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (8, None, None, false),
+                (2, None, Some(4), false),
+                (1, Some(10), Some(12), true),
+            ]
+        );
+        let ids: Vec<u64> = out[2].comments.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![1, 3]);
+        assert_eq!(out[2].comments[1].author.name, "user3");
+        assert_eq!(
+            out[2].comments[1].author.url.as_deref(),
+            Some("https://github.com/user3")
+        );
     }
 
     #[test]
